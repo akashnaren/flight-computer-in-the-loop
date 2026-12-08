@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Telemetry downloads (ESA-ADB, OPSSAT-AD, and derived files).
+# Fetch these separately. Do not commit them.
+data/
