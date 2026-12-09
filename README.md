@@ -1,75 +1,95 @@
 # Flight Computer in the Loop
 
-This project tests whether a small anomaly detector, trained on real spacecraft telemetry, can be quantized and run on an emulated flight-class CPU.
+Three numbers decide whether a small anomaly detector can ride along on a spacecraft:
 
-The detector is quantized with our own scheme, first to int8 and then to int4. Inference is compiled C, running on the emulator, with instruction and cycle counts measured. It also has to stay quiet during commanded changes. Those changes are rare, but they are nominal operations, not failures.
+1. **Compression.** How many points of corrected event-wise F0.5 the int8 and int4 copies lose against the float copy of the same model.
+2. **Accuracy.** How that float model compares with the best published lightweight baseline (pruned Telemanom-ESA, 0.786 on Mission 1) and with Chronos-2.
+3. **On-board cost.** Instructions per sample and kilobytes of memory on an emulated RISC-V flight-class stand-in. False alarms on rare nominal events are counted on their own, apart from real anomalies.
 
-## Headline claim
+Integer quantization is a standard tool. The measurement is the combination: a causal detector, the accuracy it keeps after it is shrunk, and what it costs to run on a flight-class CPU.
 
-The claim this work is built to test, once there are measurements:
+Stage 1 builds the check that later models have to pass. It loads Mission 1 of the ESA Anomaly Dataset, version 2, resamples it the way the benchmark does, and scores Global STD with the official ESAScores metric. The gate is Global STD5 = 0.253 corrected event-wise F0.5 on the Mission 1 lightweight channels, anomalies and rare nominal events together.
 
-> A quantized detector within X% of a foundation model, at Y instructions per sample on an emulated flight CPU, with false alarms on rare nominal events measured.
+`python -m pipeline.stage1 --data-dir data` measured **0.25268680372486935**. That is the published 0.253 at the three decimals the paper prints. Corrected precision was 0.2882207712415076 (published 0.288) and corrected recall was 0.16923076923076924 (published 0.169). The scorer and the target were not adjusted. The table is [results/stage1_baselines.csv](results/stage1_baselines.csv).
 
-X and Y are placeholders. They are not results.
+## The problem
 
-Whether giving the model telecommands reduces false alarms on those commanded changes is a question to test. The outcome gets reported either way.
+Operators watch hundreds of telemetry channels. A few of them are genuine anomalies. Many more are rare events that are unusual and still nominal: a commanded change, a planned manoeuvre, a mode switch. An alarm on those events wastes the operator's time, so the benchmark scores them together with anomalies and, separately, we count how many of them were alarmed.
 
-## Status
+The data are real ESA mission telemetry, anonymized. Names, times, and values are rescaled, so a "30 second" sample is anonymized time, not flight time. Mission 1 is the first benchmark mission. The lightweight subset is channels 41–46, one subsystem with a low signal-to-noise ratio. That subset is where the published lightweight numbers come from.
 
-Scaffolding only. No model has been trained, and this repository has no scores, no false-alarm counts, and no instruction or cycle measurements.
+## How this stage works
+
+Raw channel files are zip-compressed pickled tables. Each table has a timestamp index and one value column, sampled irregularly. The pipeline carries the last value forward onto one 30-second grid, splits the series at 2007-01-01 (that timestamp stays in training; the test set starts on the next step), and keeps 2006-10-01 through the split as the validation tail. Global STD does not tune anything on validation or on the test set. It estimates each channel's mean and standard deviation from nominal training samples and raises an alarm when a new sample is more than 5 standard deviations away (STD5) or 3 (STD3). The decision uses the current sample only.
+
+Scores are written with no header, one row per test timestamp, and one 0/1 column per channel. The benchmark's global alarm is the maximum across those columns. ESAScores then reports the corrected event-wise F0.5, which is the benchmark's main number. Two modes are always reported: combined (anomalies and rare nominal events, the benchmark default) and anomalies only. A third count says how many rare nominal events in the test set contained at least one alarm.
+
+## Results
+
+Published Mission 1 lightweight corrected event-wise F0.5, from the DMLR paper (phase 5, the 84-month training set), next to the number this repository computed:
+
+| Baseline | Mode | Published | This run |
+| --- | --- | ---: | ---: |
+| Global STD5 | combined | 0.253 | 0.2526868037 |
+| Global STD5 | anomalies only | 0.211 | 0.2113638887 |
+| Global STD3 | combined | 0.001 | 0.0010811798 |
+| Global STD3 | anomalies only | <0.001 | 0.0003478250 |
+| Telemanom-ESA | combined | 0.178 | not run |
+| Telemanom-ESA | anomalies only | 0.090 | not run |
+| Pruned Telemanom-ESA | combined | 0.786 | not run |
+| Pruned Telemanom-ESA | anomalies only | 0.968 | not run |
+
+The lightweight test set, after the benchmark's fully-inside time filter and the channel filter, has 29 anomalies and 36 rare nominal events. Global STD5 raised an alarm inside 4 of those 36 rare nominal events. Global STD3 raised one inside 19 of 36.
+
+Scorer checks on a synthetic series, using unmodified ESAScores: an all-ones prediction scores 0.0, and an exact copy of the ground-truth intervals scores 1.0. An all-zero prediction does not return 0. `ESAScores.score` raises `ValueError: zero-size array to reduction operation maximum which has no identity` inside its affiliation block. That exception is recorded in [results/stage1_sanity.csv](results/stage1_sanity.csv). The scorer was not patched.
+
+Telemanom-ESA is a trained neural net. This stage does not retrain it. Isolation forest is also not fitted.
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+python -m pipeline.stage1 --data-dir data
+```
+
+That command downloads Mission 1 from Zenodo record [15237121](https://zenodo.org/records/15237121) if the files are not already under `data/`, checks the zip against the record's MD5, resamples the lightweight channels, writes the STD5 score file under `data/derived/`, and prints the score table. `data/` is gitignored. Dataset files are never committed.
+
+Tests, which do not need the dataset:
+
+```bash
+python -m pytest
+```
 
 ## Data
 
-The dataset is the ESA Anomaly Dataset (ESA-ADB): real telemetry from three ESA missions. Channels are anonymized.
+The dataset is the ESA Anomaly Dataset (ESA-ADB), version 2.
 
-- Download: https://zenodo.org/records/12528696
+- Download: https://zenodo.org/records/15237121
 - Concept DOI: https://zenodo.org/records/12528695
-- Paper: [European Space Agency Benchmark for Anomaly Detection in Satellite Telemetry](https://arxiv.org/abs/2406.17826)
+- Paper: [European Space Agency Dataset and Benchmark for Real-World Anomaly Detection in Spacecraft Time Series](https://data.mlr.press/assets/pdf/v03-23.pdf) (DMLR, 2026). The preprint is [arXiv:2406.17826](https://arxiv.org/abs/2406.17826).
 - Benchmark code (MIT): https://github.com/kplabs-pl/ESA-ADB
 
-Mission 1 and Mission 2 are the two benchmark missions. Together they have 176 channels, 821 telecommands, and 844 annotated events, of which 148 are anomalies. Mission 3 is not part of the benchmark. All three missions together have 224 channels, 1,430 annotated events, and 156 anomalies. The Zenodo record is about 11.6 GB compressed.
+All three missions together have 224 channels and 157 anomalies: Mission 1 has 118, Mission 2 has 31, Mission 3 has 8. The figure 156 is Mission 3's count of invalid segments, not the anomaly count. Mission 1 and Mission 2 are the benchmark missions. Mission 3 is excluded by the benchmark authors. The Zenodo record is about 11.6 GB compressed.
 
-ESA-ADB is licensed CC BY 3.0 IGO. Credit ESA when you use it. Download it separately into `data/`. That directory is listed in `.gitignore`, and the dataset files must not be committed.
+ESA-ADB is licensed CC BY 3.0 IGO. Credit ESA when you use it.
 
-For a quicker start, the smaller OPSSAT-AD set is at https://zenodo.org/records/12588359. Download it separately as well, and do not commit it. It keeps its own license.
+The official scorer is copied, unmodified, into `eval/official_esa/` from the ESA-ADB repository (MIT). See [docs/design/stage1.md](docs/design/stage1.md) for the design record.
 
-## Plan
+## What comes next
 
-Each stage can ship on its own.
-
-### 1. Data pipeline and baselines
-
-Build the data pipeline and simple baselines: threshold alarms and an isolation forest. Score them with the ESA event-wise F0.5 and the corrected event-wise F0.5. Start on Mission 1.
-
-### 2. Small forecaster
-
-Train a small forecaster (a 1D-CNN, a TCN, or a GRU). Detection is forecast error above a threshold. After a telemetry-only model works, add telecommands as inputs. Include a zero-shot foundation-model baseline, for example Chronos-2.
-
-### 3. Our own quantization
-
-Post-training int8 first, then quantization-aware training and int4.
-
-### 4. Emulator
-
-Run the C inference as a periodic task on an emulated flight-class CPU, and measure instructions and cycles against a deadline.
-
-The default stand-in is RISC-V (RV32IM) via QEMU or Renode. Most ESA flight computers have historically used SPARC LEON processors, and RISC-V is an emerging option, so this target is a flight-class stand-in. An emulator of our own is optional later.
-
-### 5. Stretch
-
-Bit-flip fault injection, a dashboard, and distillation. Sparse-autoencoder interpretability is not planned.
+Later stages train a small causal forecaster, compare it with Chronos-2, shrink it to int8 and int4, and count instructions on a RISC-V stand-in (`qemu` with an instruction-count plugin). Most ESA flight computers have been SPARC LEON machines. RISC-V is an emerging option, so the emulator is a flight-class stand-in, not a claim about a specific onboard computer. Thresholds stay on the validation split. Nothing in the detector is allowed to read a future sample.
 
 ## Layout
 
-- `pipeline/` — load and prepare ESA-ADB, starting with Mission 1.
-- `models/` — baselines, the small forecaster, telecommand inputs, and the foundation-model baseline.
-- `quantization/` — post-training int8, then quantization-aware training and int4.
-- `emulator/` — C inference as a periodic task, with instruction and cycle counts.
-- `eval/` — event-wise F0.5, false alarms on rare nominal events, and the cost measurements.
-- `data/` — local dataset download. Gitignored. Never commit it.
+- `pipeline/` loads Mission 1, resamples it, and runs the stage 1 command.
+- `models/` holds Global STD. Later stages add the forecaster.
+- `eval/` holds the official scorer, the output contract, and the score table.
+- `quantization/` and `emulator/` are placeholders for later stages.
+- `data/` is the local dataset download. Gitignored.
+- `docs/design/stage1.md` records the stage 1 design choices.
 
 ## License
 
 Code in this repository is MIT. See [LICENSE](LICENSE).
 
-ESA-ADB remains under CC BY 3.0 IGO. Credit ESA. OPSSAT-AD and any other dataset keep the license on their own record. The ESA-ADB benchmark code is MIT and lives in its own repository.
+ESA-ADB remains under CC BY 3.0 IGO. Credit ESA. The copied ESA-ADB scoring code stays under its own MIT license in `eval/official_esa/LICENSE`. The affiliation metrics keep the MIT license in `eval/official_esa/affiliation_based_metrics_repo/LICENSE`.

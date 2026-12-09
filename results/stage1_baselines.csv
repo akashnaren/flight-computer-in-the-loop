@@ -1,0 +1,9 @@
+baseline,mode,published,ours
+Global STD5,combined,0.253,0.2526868037
+Telemanom-ESA,combined,0.178,not run
+Telemanom-ESA-Pruned,combined,0.786,not run
+Telemanom-ESA-Pruned,anomalies,0.968,not run
+Global STD5,anomalies,0.211,0.2113638887
+Telemanom-ESA,anomalies,0.090,not run
+Global STD3,combined,0.001,0.0010811798
+Global STD3,anomalies,<0.001,0.0003478250

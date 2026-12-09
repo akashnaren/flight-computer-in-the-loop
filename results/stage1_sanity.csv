@@ -1,0 +1,4 @@
+sanity,status,EW_F_0.50
+all_zeros,error,ValueError: zero-size array to reduction operation maximum which has no identity
+all_ones,scored,0.0
+exact_copy,scored,1.0
