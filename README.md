@@ -26,24 +26,34 @@ Scores are written with no header, one row per test timestamp, and one 0/1 colum
 
 ## Results
 
-Published Mission 1 lightweight corrected event-wise F0.5, from the DMLR paper (phase 5, the 84-month training set), next to the number this repository computed:
+Published Mission 1 lightweight corrected event-wise F0.5, from the DMLR paper (phase 5, the 84-month training set), next to the number this repository computed. Stage 2 detectors are causal: an alarm at time t uses only samples up to t. The Kaggle winning entries used centered windows, which this repository does not. Their official final score (first place 0.865) is on a hidden test set and is context only.
 
-| Baseline | Mode | Published | This run |
+| Detector | Mode | Published | This run |
 | --- | --- | ---: | ---: |
 | Global STD5 | combined | 0.253 | 0.2526868037 |
 | Global STD5 | anomalies only | 0.211 | 0.2113638887 |
 | Global STD3 | combined | 0.001 | 0.0010811798 |
 | Global STD3 | anomalies only | <0.001 | 0.0003478250 |
-| Telemanom-ESA | combined | 0.178 | not run |
-| Telemanom-ESA | anomalies only | 0.090 | not run |
+| Telemanom-ESA | combined | 0.178 | 0.0256737299 |
+| Telemanom-ESA | anomalies only | 0.090 | 0.0048694982 |
 | Pruned Telemanom-ESA | combined | 0.786 | not run |
 | Pruned Telemanom-ESA | anomalies only | 0.968 | not run |
+| Trailing IQR (selected) | combined | — | 0.3998726166 |
+| Trailing IQR (selected) | anomalies only | — | 0.3075792510 |
 
-The lightweight test set, after the benchmark's fully-inside time filter and the channel filter, has 29 anomalies and 36 rare nominal events. Global STD5 raised an alarm inside 4 of those 36 rare nominal events. Global STD3 raised one inside 19 of 36.
+The lightweight test set, after the benchmark's fully-inside time filter and the channel filter, has 29 anomalies and 36 rare nominal events. Global STD5 raised an alarm inside 4 of those 36. The selected stage 2 detector, a trailing IQR on the sum of channels 41–46, raised one inside 6 of 36. Its test combined score is 0.39987261659698053. That detector was chosen because its validation combined score, 0.7142857142857143, was the best in the pool. The validation tail has only 3 events, and that score is one rare-event hit with both anomalies missed. The test set was not used to choose it.
+
+Stage 2 also trains a small causal TCN (3190 parameters, or 4070 with priority ≥ 3 telecommands) for three seeds. Adding those telecommand indicators did not raise the validation score above the trailing IQR. It did lower the TCN's rare-nominal test hits (11–15 of 36, against 18–35 without the commands). The published Telemanom-ESA weights were downloaded with no Kaggle login and scored with a causal threshold. That run is not the benchmark's own 0.178: the threshold is ours, and the shipped reconstruction file is a different, shorter series. Pruned Telemanom-ESA was not run. Chronos-2 was not run. The full table, seeds, and rare-nominal counts are in [results/stage2_results.csv](results/stage2_results.csv). The design record is [docs/design/stage2.md](docs/design/stage2.md).
+
+```bash
+python -m pipeline.stage2 --data-dir data
+```
+
+That command reuses the stage 1 cache and checks that Global STD5 combined is still exactly 0.25268680372486935.
 
 Scorer checks on a synthetic series, using unmodified ESAScores: an all-ones prediction scores 0.0, and an exact copy of the ground-truth intervals scores 1.0. An all-zero prediction does not return 0. `ESAScores.score` raises `ValueError: zero-size array to reduction operation maximum which has no identity` inside its affiliation block. That exception is recorded in [results/stage1_sanity.csv](results/stage1_sanity.csv). The scorer was not patched.
 
-Telemanom-ESA is a trained neural net. This stage does not retrain it. Isolation forest is also not fitted.
+Isolation forest is not fitted.
 
 ## Run it
 
@@ -81,12 +91,12 @@ Later stages train a small causal forecaster, compare it with Chronos-2, shrink 
 
 ## Layout
 
-- `pipeline/` loads Mission 1, resamples it, and runs the stage 1 command.
-- `models/` holds Global STD. Later stages add the forecaster.
+- `pipeline/` loads Mission 1, resamples it, and runs the stage 1 and stage 2 commands.
+- `models/` holds Global STD, the causal IQR, the small TCN, and Telemanom-ESA inference.
 - `eval/` holds the official scorer, the output contract, and the score table.
 - `quantization/` and `emulator/` are placeholders for later stages.
 - `data/` is the local dataset download. Gitignored.
-- `docs/design/stage1.md` records the stage 1 design choices.
+- `docs/design/stage1.md` and `docs/design/stage2.md` record the design choices.
 
 ## License
 
