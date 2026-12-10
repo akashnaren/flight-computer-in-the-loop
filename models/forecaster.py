@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
+from numpy.lib.stride_tricks import as_strided
 from torch import nn
 
 
@@ -105,10 +106,25 @@ def fit_norm(values: np.ndarray, labels: np.ndarray) -> NormStats:
     return NormStats(mean=mean, std=std)
 
 
+def receptive_field(kernel: int, dilations: tuple[int, ...]) -> int:
+    """How many past samples, including the current one, the stack can see."""
+    return 1 + (kernel - 1) * sum(dilations)
+
+
 def _windows(values: np.ndarray, times: np.ndarray, window: int) -> np.ndarray:
-    offsets = np.arange(window, dtype=np.int64)
-    index = times[:, None] - window + offsets[None, :]
-    return values[index]
+    """Windows ``values[t - window:t]`` for each t in ``times``.
+
+    A contiguous series is read through a stride view. The copy is only
+    the gathered batch, and index ``t`` does not include sample ``t``.
+    """
+    values = np.ascontiguousarray(values)
+    stride_row, stride_col = values.strides
+    view = as_strided(
+        values,
+        shape=(len(values) - window + 1, window, values.shape[1]),
+        strides=(stride_row, stride_row, stride_col),
+    )
+    return view[np.asarray(times) - window]
 
 
 def train_forecaster(
@@ -127,6 +143,7 @@ def train_forecaster(
     patience: int = 2,
     lr: float = 1e-3,
     val_points: int = 20000,
+    max_steps_per_epoch: int | None = None,
 ) -> tuple[CausalForecaster, NormStats, TrainHistory]:
     """Fit on ``fit_mask`` rows, including annotated anomalies.
 
@@ -171,6 +188,8 @@ def train_forecaster(
 
     for epoch in range(max_epochs):
         order = rng.permutation(positions)
+        if max_steps_per_epoch is not None:
+            order = order[: max_steps_per_epoch * batch_size]
         model.train()
         steps = 0
         for start in range(0, len(order) - batch_size + 1, batch_size):

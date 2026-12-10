@@ -18,6 +18,7 @@ class Candidate:
     val_f05: float
     parameters: int
     on_board: bool
+    neural: bool = False
 
 
 def choose_candidate(candidates: list[Candidate]) -> Candidate:
@@ -26,3 +27,8 @@ def choose_candidate(candidates: list[Candidate]) -> Candidate:
         raise ValueError("no on-board candidate")
     pool.sort(key=lambda candidate: (-candidate.val_f05, candidate.parameters, candidate.name))
     return pool[0]
+
+
+def choose_neural(candidates: list[Candidate]) -> Candidate:
+    """Best on-board neural model by the same rule. Stage 3 quantizes this one."""
+    return choose_candidate([candidate for candidate in candidates if candidate.neural])

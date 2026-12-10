@@ -3,20 +3,18 @@
 Usage:
     python -m pipeline.stage2 --data-dir data
 
-The command reuses the stage 1 cache, checks that Global STD5 combined
-is still 0.25268680372486935, then fits IQR rules, a small TCN, and the
-published Telemanom-ESA weights when they download without a login.
-Quantiles, thresholds, seeds, and post-processing are chosen on the
-validation tail only. Test labels are used after that choice.
+The command reuses the stage 1 cache and checks that Global STD5 combined
+is still 0.25268680372486935. Fences, thresholds, and TCN weights are
+chosen by walk-forward blocks inside the training period. Each frozen
+candidate is then scored once on the official test split.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import subprocess
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -24,21 +22,40 @@ import pandas as pd
 import torch
 
 from eval.contract import write_scores
-from eval.official_esa import ESAScores
-from eval.scoring import COMBINED, labels_for_scoring, prediction_frame, score_modes, summarize_events
-from models.error_threshold import trailing_error_alarms
-from models.forecaster import CausalForecaster, NormStats, absolute_errors, parameter_count, train_forecaster
+from models.forecaster import parameter_count
 from models.global_std import fit_means_stds, predict
-from models.iqr import IQRSpec, alarms_from_quartiles, alarms_from_rolling, fences, fit_quartiles, mask_from_fences
-from models.postprocess import apply_postprocess
-from models.rolling import rolling_quartiles
-from models.selection import Candidate, choose_candidate
+from models.iqr import IQRSpec
+from models.selection import Candidate, choose_candidate, choose_neural
 from models.telemanom import WINDOW as TELEMANOM_WINDOW
 from models.telemanom import keras_parameter_count
-from pipeline.labels import count_categories
+from pipeline.chronos_ref import CHRONOS_CONTEXT, run_chronos
 from pipeline.mission import MISSION1
-from pipeline.reference_models import chronos_report
-from pipeline.splits import validation_mask
+from pipeline.stage1 import ensure_mission_dir, find_mission_dir, load_prepared
+from pipeline.stage2_score import BlockView, build_blocks, rows_for_alarms
+from pipeline.stage2_search import (
+    ERROR_WINDOWS,
+    FrozenError,
+    apply_error_choice,
+    block_iqr_alarms,
+    choice_detail,
+    search_error_thresholds,
+    search_iqr,
+    search_suppression,
+    spec_label,
+    suppress,
+    test_iqr_alarms,
+)
+from pipeline.stage2_table import ScoredRow, render_table
+from pipeline.stage2_tcn import (
+    CONFIGS,
+    SEEDS,
+    block_errors,
+    cached_series_errors,
+    load_choice,
+    load_or_train,
+    save_choice,
+)
+from pipeline.telecommands import telecommand_matrix
 from pipeline.telemanom_esa import (
     ARCHIVE_SHA256,
     H5_SHA256,
@@ -49,611 +66,22 @@ from pipeline.telemanom_esa import (
     cached_errors,
     load_published,
 )
-from pipeline.stage1 import ensure_mission_dir, find_mission_dir, load_prepared
-from pipeline.telecommands import telecommand_matrix
+from pipeline.walkforward import BLOCK_COUNT, block_length, mean_defined, walk_forward_blocks
 
 
 GATE_COMBINED = 0.25268680372486935
-GLOBAL_ALPHAS = (1.5, 3.5, 6.0, 10.0, 15.0)
-TRAILING_WINDOWS = (2880, 20160, 140000)
-TRAILING_ALPHAS = (1.5, 3.0, 3.5, 6.0)
-TRAILING_SCOPES = ("per_channel", "sum", "per_or_sum")
-ERROR_WINDOWS = (2880, 20160, 140000)
-ERROR_PAIRS = ((1.5, 1.5), (3.0, 3.0), (3.0, 4.0), (3.5, 3.5))
-ERROR_QUANTILES = (0.99, 0.995, 0.999)
-POST_KS = (1, 3, 5)
-POST_EXTENDS = (0, 2, 10)
-TC_HOLDS = (0, 1, 5, 20)
-SEEDS = (0, 1, 2)
-TCN_WINDOW = 64
-TCN_HIDDEN = 16
-TCN_KERNEL = 5
-TCN_DILATIONS = (1, 2, 4)
-TCN_BATCH = 512
-TCN_EPOCHS = 3
-TCN_PATIENCE = 2
-TCN_LR = 1e-3
-SELECTION_VERSION = 1
-
-RESULT_HEADER = (
-    "detector,split,mode,f05,precision,recall,rare_hits,rare_total,anomalies,"
-    "parameters,seed,detail,selected"
+SELECTION_VERSION = 2
+PRUNED_REASON = (
+    "not_run. Pruned Telemanom-ESA is the same LSTM with min_error_value 0.007 and the "
+    "Hundman dynamic threshold: smoothed error, an epsilon search over z in 2.5..12 inside "
+    "a window that includes the samples being scored, and sequence pruning with p=0.13. "
+    "That window looks ahead and uses other sequences in the window, so it is not causal. "
+    "The published anomaly_scores_Pruned.ts has 521280 rows, not this 7364161-row test. "
+    "The shipped hyper_params.json has min_error_value 0, epochs 1000 and patience 300, "
+    "not the paper's lightweight schedule of 35 epochs, patience 10 and min_error 0.007. "
+    "Retraining that schedule was 0.5906 s/step, 35000 steps, about 5.74 hours, above the "
+    "2 hour cutoff. The published combined 0.786 was not reproduced."
 )
-
-
-@dataclass
-class FrozenError:
-    kind: str
-    quantile: float | None
-    thresholds: list[float] | None
-    window: int | None
-    alpha: float | None
-    beta: float | None
-    post_k: int
-    post_extend: int
-    val_f05: float
-
-
-@dataclass
-class ScoredRow:
-    detector: str
-    split: str
-    mode: str
-    f05: float | None
-    precision: float | None
-    recall: float | None
-    rare_hits: int | None
-    rare_total: int | None
-    anomalies: int | None
-    parameters: int | None
-    seed: str
-    detail: str
-    selected: int
-
-
-def _num(value: float | None) -> str:
-    if value is None:
-        return ""
-    return repr(float(value))
-
-
-def format_row(row: ScoredRow) -> str:
-    detail = row.detail.replace(",", ";").replace("\n", " ")
-    cells = [
-        row.detector,
-        row.split,
-        row.mode,
-        _num(row.f05),
-        _num(row.precision),
-        _num(row.recall),
-        "" if row.rare_hits is None else str(row.rare_hits),
-        "" if row.rare_total is None else str(row.rare_total),
-        "" if row.anomalies is None else str(row.anomalies),
-        "" if row.parameters is None else str(row.parameters),
-        row.seed,
-        detail,
-        str(row.selected),
-    ]
-    return ",".join(cells)
-
-
-def render_table(rows: list[ScoredRow]) -> str:
-    return "\n".join([RESULT_HEADER, *[format_row(row) for row in rows]])
-
-
-class SplitScorer:
-    """ESAScores on one split. Affiliation prints go to a log file."""
-
-    def __init__(self, labels: pd.DataFrame, index: pd.DatetimeIndex, channels: list[str], log_path: Path) -> None:
-        self.index = index
-        self.channels = channels
-        self.table = labels_for_scoring(labels, index, channels)
-        self.log_path = log_path
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    def combined(self, alarms: np.ndarray) -> tuple[float, str]:
-        if len(self.table) == 0:
-            return 0.0, "no_events_inside_split"
-        predictions = prediction_frame(self.index, alarms)
-        metric = ESAScores(betas=0.5, select_labels=COMBINED)
-        with self.log_path.open("a") as handle, contextlib.redirect_stdout(handle):
-            try:
-                scored = metric.score(self.table.drop(columns=["Channel"]), predictions)
-            except ValueError as exc:
-                if "zero-size array" not in str(exc):
-                    raise
-                return 0.0, "no_predicted_events"
-        return float(scored["EW_F_0.50"]), ""
-
-    def full(self, alarms: np.ndarray):
-        note = ""
-        modes = {}
-        with self.log_path.open("a") as handle, contextlib.redirect_stdout(handle):
-            try:
-                modes = score_modes(self.table, self.index, alarms)
-            except ValueError as exc:
-                if "zero-size array" not in str(exc):
-                    raise
-                note = "no_predicted_events"
-        events = summarize_events(self.table, self.index, alarms)
-        packed = []
-        for mode in ("combined", "anomalies"):
-            if note:
-                packed.append((mode, 0.0, None, None, note))
-                continue
-            scored = modes[mode]
-            packed.append(
-                (
-                    mode,
-                    float(scored["EW_F_0.50"]),
-                    float(scored["EW_precision"]),
-                    float(scored["EW_recall"]),
-                    "",
-                )
-            )
-        return packed, events
-
-
-def _spec_label(spec: IQRSpec) -> str:
-    column = "" if spec.column is None else f":{spec.column}"
-    window = "global" if spec.window is None else str(spec.window)
-    return (
-        f"{spec.scope}{column} a={spec.alpha} b={spec.beta} w={window} "
-        f"k={spec.post_k} ext={spec.post_extend}"
-    )
-
-
-def _global_specs(n_channels: int) -> list[IQRSpec]:
-    specs = []
-    for alpha in GLOBAL_ALPHAS:
-        for scope in ("per_channel", "sum", "per_or_sum"):
-            specs.append(IQRSpec(scope=scope, alpha=alpha, beta=alpha))
-        for column in range(n_channels):
-            specs.append(IQRSpec(scope="column", alpha=alpha, beta=alpha, column=column))
-            specs.append(IQRSpec(scope="column_or_sum", alpha=alpha, beta=alpha, column=column))
-    return specs
-
-
-def _best(scored: list[tuple[float, IQRSpec, str]]) -> tuple[float, IQRSpec]:
-    scored.sort(key=lambda item: (-item[0], _spec_label(item[1])))
-    return scored[0][0], scored[0][1]
-
-
-def predicted_runs(alarms: np.ndarray) -> int:
-    """How many times the global alarm turns on. The scorer sees that series."""
-    series = np.asarray(alarms).max(axis=1).astype(np.uint8)
-    if series.size == 0:
-        return 0
-    starts = np.empty(series.size, dtype=bool)
-    starts[0] = series[0] == 1
-    if series.size > 1:
-        starts[1:] = (series[1:] == 1) & (series[:-1] == 0)
-    return int(starts.sum())
-
-
-def search_score(scorer: SplitScorer, alarms: np.ndarray, run_limit: int = 8000) -> tuple[float, str]:
-    """Score a validation candidate.
-
-    A fence that chatters creates one predicted event per run. Affiliation
-    inside unmodified ESAScores then becomes the slow part of the search.
-    Configurations with more than ``run_limit`` runs are recorded as 0 and
-    cannot win. The frozen winner is still scored with ESAScores, with no
-    run limit, on the test set.
-    """
-    runs = predicted_runs(alarms)
-    if runs > run_limit:
-        return 0.0, f"skipped_{runs}_runs"
-    return scorer.combined(alarms)
-
-
-def _search_post(raw: np.ndarray, score_fn) -> tuple[int, int, float]:
-    best_f05 = -1.0
-    best_k = 1
-    best_steps = 0
-    for k in POST_KS:
-        for steps in POST_EXTENDS:
-            f05, note = score_fn(apply_postprocess(raw, k, steps))
-            print(f"post k={k} ext={steps} val_f05={f05:.6g} {note}", flush=True)
-            if f05 > best_f05:
-                best_f05 = f05
-                best_k = k
-                best_steps = steps
-    return best_k, best_steps, best_f05
-
-
-def _suppress(alarms: np.ndarray, indicator: np.ndarray, hold: int) -> np.ndarray:
-    """Zero alarms on a sample that has a command in the past ``hold`` steps or now."""
-    indicator = np.asarray(indicator, dtype=bool)
-    active = indicator.copy()
-    for lag in range(1, hold + 1):
-        active[lag:] = np.logical_or(active[lag:], indicator[:-lag])
-    cleaned = np.array(alarms, copy=True)
-    cleaned[active] = 0
-    return cleaned
-
-
-def _require_suffix(mask: np.ndarray) -> None:
-    index = np.flatnonzero(mask)
-    if len(index) == 0 or not np.all(mask[index[0] :]):
-        raise ValueError("validation mask is empty or not a contiguous suffix")
-
-
-def _history_segment(values: np.ndarray, val_mask: np.ndarray, window: int) -> tuple[np.ndarray, int]:
-    first = int(np.flatnonzero(val_mask)[0])
-    start = max(0, first - (window - 1))
-    return values[start:], first - start
-
-
-def _trailing_slice(values: np.ndarray, spec: IQRSpec, prefix: int) -> np.ndarray:
-    return alarms_from_rolling(values, spec)[prefix:]
-
-
-def _rows(detector, split, packed, parameters, seed, detail) -> list[ScoredRow]:
-    mode_rows, events = packed
-    rows = []
-    for mode, f05, precision, recall, note in mode_rows:
-        rows.append(
-            ScoredRow(
-                detector=detector,
-                split=split,
-                mode=mode,
-                f05=f05,
-                precision=precision,
-                recall=recall,
-                rare_hits=events["rare_nominal_with_alarm"],
-                rare_total=events["rare_nominal_total"],
-                anomalies=events["anomalies"],
-                parameters=parameters,
-                seed=seed,
-                detail=(detail + " " + note).strip(),
-                selected=0,
-            )
-        )
-    return rows
-
-
-def _mean_spread(values: list[float]) -> tuple[float, float]:
-    array = np.asarray(values, dtype=np.float64)
-    if len(array) == 1:
-        return float(array[0]), 0.0
-    return float(array.mean()), float(array.std(ddof=1))
-
-
-def _save_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-
-def _indicator(values: np.ndarray) -> np.ndarray:
-    if values.size == 0:
-        return np.zeros(len(values), dtype=bool)
-    return np.any(values != 0, axis=1)
-
-
-def search_iqr(train: dict, val_mask: np.ndarray, scorer: SplitScorer, tc_train: np.ndarray | None, grid_path: Path):
-    values = train["values"]
-    labels = train["labels"]
-    fit_mask = ~val_mask
-    fitted = fit_quartiles(values, labels, fit_mask)
-    val_values = values[val_mask]
-    grid = ["family,spec,val_f05,note"]
-    scored = []
-    for spec in _global_specs(values.shape[1]):
-        f05, note = search_score(scorer, alarms_from_quartiles(val_values, fitted, spec))
-        grid.append(f"global_iqr,{_spec_label(spec)},{_num(f05)},{note}")
-        scored.append((f05, spec, note))
-        print(f"global {_spec_label(spec)} val_f05={f05:.6g} {note}", flush=True)
-    _raw_f05, global_spec = _best(scored)
-    raw = alarms_from_quartiles(val_values, fitted, replace(global_spec, post_k=1, post_extend=0))
-    k, steps, global_val = _search_post(raw, lambda alarms: search_score(scorer, alarms))
-    global_spec = replace(global_spec, post_k=k, post_extend=steps)
-    grid.append(f"global_iqr_post,{_spec_label(global_spec)},{_num(global_val)},")
-    print(f"global winner {_spec_label(global_spec)} {global_val:.6g}", flush=True)
-
-    scored = []
-    for window in TRAILING_WINDOWS:
-        segment, prefix = _history_segment(values, val_mask, window)
-        per_q1, per_q3 = rolling_quartiles(segment, window)
-        sum_q1, sum_q3 = rolling_quartiles(segment.sum(axis=1), window)
-        for alpha in TRAILING_ALPHAS:
-            for scope in TRAILING_SCOPES:
-                spec = IQRSpec(scope=scope, alpha=alpha, beta=alpha, window=window)
-                alarms = mask_from_fences(segment, per_q1, per_q3, sum_q1, sum_q3, spec)[prefix:]
-                f05, note = search_score(scorer, alarms)
-                grid.append(f"trailing_iqr,{_spec_label(spec)},{_num(f05)},{note}")
-                scored.append((f05, spec, note))
-                print(f"trailing {_spec_label(spec)} val_f05={f05:.6g} {note}", flush=True)
-    _raw_f05, trailing_spec = _best(scored)
-    segment, prefix = _history_segment(values, val_mask, int(trailing_spec.window))
-    raw = alarms_from_rolling(segment, replace(trailing_spec, post_k=1, post_extend=0))[prefix:]
-    k, steps, trailing_val = _search_post(raw, lambda alarms: search_score(scorer, alarms))
-    trailing_spec = replace(trailing_spec, post_k=k, post_extend=steps)
-    grid.append(f"trailing_iqr_post,{_spec_label(trailing_spec)},{_num(trailing_val)},")
-    print(f"trailing winner {_spec_label(trailing_spec)} {trailing_val:.6g}", flush=True)
-
-    if global_val >= trailing_val:
-        family = "global_iqr"
-        base = alarms_from_quartiles(val_values, fitted, global_spec)
-        base_val = global_val
-    else:
-        family = "trailing_iqr"
-        segment, prefix = _history_segment(values, val_mask, int(trailing_spec.window))
-        base = alarms_from_rolling(segment, trailing_spec)[prefix:]
-        base_val = trailing_val
-    hold = 0
-    hold_val = base_val
-    if tc_train is not None and tc_train.shape[1] > 0:
-        indicator = _indicator(tc_train)[val_mask]
-        for candidate_hold in TC_HOLDS:
-            alarms = _suppress(base, indicator, candidate_hold)
-            f05, note = search_score(scorer, alarms)
-            grid.append(f"suppress_{family},hold={candidate_hold},{_num(f05)},{note}")
-            print(f"suppress {family} hold={candidate_hold} val_f05={f05:.6g} {note}", flush=True)
-            if f05 > hold_val or (f05 == hold_val and candidate_hold < hold):
-                hold_val = f05
-                hold = candidate_hold
-    grid_path.parent.mkdir(parents=True, exist_ok=True)
-    grid_path.write_text("\n".join(grid) + "\n")
-    return global_spec, global_val, trailing_spec, trailing_val, family, hold, hold_val
-
-
-def _grid_line(path: Path, family: str, spec: str, f05: float, note: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        path.write_text("family,spec,val_f05,note\n")
-    with path.open("a") as handle:
-        handle.write(f"{family},{spec},{_num(f05)},{note}\n")
-
-
-def search_error_threshold(
-    errors,
-    valid,
-    scored_from: int,
-    nominal_scored: np.ndarray,
-    score_fn,
-    grid_path: Path,
-    family: str,
-) -> FrozenError:
-    scored_errors = errors[scored_from:]
-    scored_valid = valid[scored_from:]
-    fit = nominal_scored & scored_valid
-    if not np.any(fit):
-        raise ValueError("no nominal validation errors to fit a threshold")
-    best: tuple[float, FrozenError] | None = None
-
-    def consider(f05: float, choice: FrozenError) -> None:
-        nonlocal best
-        if best is None or f05 > best[0]:
-            best = (f05, choice)
-
-    for quantile in ERROR_QUANTILES:
-        thresholds = np.quantile(scored_errors[fit], quantile, axis=0)
-        raw = ((scored_errors > thresholds) & scored_valid[:, None]).astype(np.uint8)
-        f05, note = score_fn(raw)
-        print(f"error static q={quantile} val_f05={f05:.6g} {note}", flush=True)
-        _grid_line(grid_path, family, f"static q={quantile}", f05, note)
-        consider(f05, FrozenError("static", quantile, thresholds.tolist(), None, None, None, 1, 0, f05))
-    for window in ERROR_WINDOWS:
-        start = max(0, scored_from - window)
-        window_errors = errors[start:]
-        offset = scored_from - start
-        q1, q3 = rolling_quartiles(window_errors, window)
-        for alpha, beta in ERROR_PAIRS:
-            lower, upper = fences(q1, q3, alpha, beta)
-            raw = ((window_errors < lower) | (window_errors > upper)).astype(np.uint8)[offset:]
-            raw = (raw & scored_valid[:, None]).astype(np.uint8)
-            f05, note = score_fn(raw)
-            print(f"error trailing w={window} a={alpha} b={beta} val_f05={f05:.6g} {note}", flush=True)
-            _grid_line(grid_path, family, f"trailing w={window} a={alpha} b={beta}", f05, note)
-            consider(f05, FrozenError("trailing", None, None, window, alpha, beta, 1, 0, f05))
-    if best is None:
-        raise ValueError("error threshold search produced no candidate")
-    choice = best[1]
-    if choice.kind == "static":
-        thresholds = np.asarray(choice.thresholds)
-        raw = ((scored_errors > thresholds) & scored_valid[:, None]).astype(np.uint8)
-    else:
-        start = max(0, scored_from - int(choice.window))
-        window_errors = errors[start:]
-        offset = scored_from - start
-        q1, q3 = rolling_quartiles(window_errors, int(choice.window))
-        lower, upper = fences(q1, q3, float(choice.alpha), float(choice.beta))
-        raw = ((window_errors < lower) | (window_errors > upper)).astype(np.uint8)[offset:]
-        raw = (raw & scored_valid[:, None]).astype(np.uint8)
-    k, steps, post_f05 = _search_post(raw, score_fn)
-    _grid_line(grid_path, family, f"post k={k} ext={steps}", post_f05, "chosen")
-    return replace(choice, post_k=k, post_extend=steps, val_f05=post_f05)
-
-
-def apply_error_threshold(errors, valid, scored_from: int, choice: FrozenError) -> np.ndarray:
-    scored_valid = valid[scored_from:]
-    if choice.kind == "static":
-        thresholds = np.asarray(choice.thresholds, dtype=np.float64)
-        raw = ((errors[scored_from:] > thresholds) & scored_valid[:, None]).astype(np.uint8)
-    elif choice.kind == "trailing":
-        window = int(choice.window)
-        start = max(0, scored_from - window)
-        window_errors = errors[start:]
-        offset = scored_from - start
-        raw_full = trailing_error_alarms(
-            window_errors,
-            np.ones(len(window_errors), dtype=bool),
-            window,
-            float(choice.alpha),
-            float(choice.beta),
-        )
-        raw = (raw_full[offset:] & scored_valid[:, None]).astype(np.uint8)
-    else:
-        raise ValueError(f"unknown error threshold {choice.kind!r}")
-    return apply_postprocess(raw, choice.post_k, choice.post_extend)
-
-
-def _load_or_train(path: Path, values, labels, fit_mask, val_mask, n_targets: int, seed: int):
-    norm_path = path.with_suffix(".npz")
-    if path.exists() and norm_path.exists():
-        blob = torch.load(path, map_location="cpu", weights_only=False)
-        model = CausalForecaster(blob["n_in"], blob["n_out"], blob["hidden"], blob["kernel"], tuple(blob["dilations"]))
-        model.load_state_dict(blob["state"])
-        model.eval()
-        with np.load(norm_path) as stored:
-            norm = NormStats(mean=stored["mean"], std=stored["std"])
-        print(f"loaded {path}", flush=True)
-        return model, norm
-    model, norm, history = train_forecaster(
-        values,
-        labels,
-        fit_mask,
-        val_mask,
-        n_targets=n_targets,
-        seed=seed,
-        window=TCN_WINDOW,
-        hidden=TCN_HIDDEN,
-        kernel=TCN_KERNEL,
-        dilations=TCN_DILATIONS,
-        batch_size=TCN_BATCH,
-        max_epochs=TCN_EPOCHS,
-        patience=TCN_PATIENCE,
-        lr=TCN_LR,
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "state": model.state_dict(),
-            "n_in": model.n_in,
-            "n_out": model.n_out,
-            "hidden": TCN_HIDDEN,
-            "kernel": TCN_KERNEL,
-            "dilations": TCN_DILATIONS,
-        },
-        path,
-    )
-    np.savez(
-        norm_path,
-        mean=norm.mean,
-        std=norm.std,
-        epochs=np.array([history.epochs]),
-        val_mse=np.array([history.best_val_mse]),
-    )
-    print(
-        f"trained {path.name} epochs {history.epochs} val_mse {history.best_val_mse:.6g} "
-        f"params {parameter_count(model)}",
-        flush=True,
-    )
-    return model, norm
-
-
-def _load_telecommands(mission_dir: Path, train_index, test_index, derived: Path):
-    path = derived / "mission1_tc_priority3_v1.npz"
-    if path.exists():
-        with np.load(path, allow_pickle=False) as blob:
-            names = [str(name) for name in blob["names"].tolist()]
-            loaded = {"names": names, "train": blob["train"], "test": blob["test"]}
-        print(f"loaded telecommands {path} columns {len(names)}", flush=True)
-        return loaded
-    matrix = telecommand_matrix(mission_dir, MISSION1, {"train": train_index, "test": test_index})
-    np.savez(
-        path,
-        names=np.array(matrix["names"]),
-        train=matrix["values"]["train"],
-        test=matrix["values"]["test"],
-    )
-    nonzero = float(np.mean(matrix["values"]["train"] != 0)) if matrix["values"]["train"].size else 0.0
-    print(
-        f"telecommands {len(matrix['names'])} missing {matrix['missing']} "
-        f"train nonzero fraction {nonzero:.6g}",
-        flush=True,
-    )
-    return {"names": matrix["names"], "train": matrix["values"]["train"], "test": matrix["values"]["test"]}
-
-
-def _forecast_alarms(model, norm, values: np.ndarray, origin: int, choice: FrozenError) -> np.ndarray:
-    history = max(ERROR_WINDOWS)
-    start = max(0, origin - history - TCN_WINDOW)
-    segment = values[start:]
-    scored_from = origin - start
-    errors, valid = absolute_errors(model, segment, norm, TCN_WINDOW)
-    return apply_error_threshold(errors, valid, scored_from, choice)
-
-
-def _choice_detail(choice: FrozenError) -> str:
-    return (
-        f"{choice.kind} q={choice.quantile} w={choice.window} a={choice.alpha} b={choice.beta} "
-        f"k={choice.post_k} ext={choice.post_extend}"
-    )
-
-
-def _add_telemanom(
-    add_detector,
-    derived: Path,
-    train: dict,
-    test: dict,
-    val_mask: np.ndarray,
-    val_scorer: SplitScorer,
-    grid_path: Path,
-    use_cache: bool,
-) -> str:
-    """Score published weights with a validation-chosen causal threshold.
-
-    Returns an empty string when the detector was added, or the reason it
-    was not run. The shipped reconstruction is a different series and is
-    not passed to the scorer.
-    """
-    archive = derived / "telemanom_esa_channels41_46.tar.gz"
-    directory = derived / "telemanom_esa"
-    try:
-        model, means, stds, digest = load_published(archive, directory)
-    except TelemanomUnavailable as exc:
-        print(f"telemanom not run: {exc}", flush=True)
-        return str(exc)
-    if digest != ARCHIVE_SHA256:
-        return f"archive sha256 {digest} did not match the recorded hash"
-    parameters = keras_parameter_count(model)
-    history = max(ERROR_WINDOWS)
-    val_origin = int(np.flatnonzero(val_mask)[0])
-    choice_path = derived / "stage2" / f"telemanom_esa_v{SELECTION_VERSION}.threshold.json"
-    val_errors, val_valid, val_from = cached_errors(
-        derived / "telemanom_esa_val_errors_v1.npz",
-        model,
-        means,
-        stds,
-        train["values"],
-        val_origin,
-        history,
-    )
-    if use_cache and choice_path.exists():
-        choice = FrozenError(**json.loads(choice_path.read_text()))
-        print(f"loaded telemanom threshold {choice_path} val_f05 {choice.val_f05}", flush=True)
-    else:
-        choice = search_error_threshold(
-            val_errors,
-            val_valid,
-            val_from,
-            np.all(train["labels"][val_mask] == 0, axis=1),
-            lambda alarms: search_score(val_scorer, alarms),
-            grid_path,
-            "telemanom_esa",
-        )
-        _save_json(choice_path, asdict(choice))
-    val_alarms = apply_error_threshold(val_errors, val_valid, val_from, choice)
-    joined = np.vstack([train["values"], test["values"]])
-    test_errors, test_valid, test_from = cached_errors(
-        derived / "telemanom_esa_test_errors_v1.npz",
-        model,
-        means,
-        stds,
-        joined,
-        len(train["values"]),
-        history,
-    )
-    test_alarms = apply_error_threshold(test_errors, test_valid, test_from, choice)
-    detail = (
-        f"{TELEMANOM_SOURCE} license {TELEMANOM_LICENSE} "
-        f"archive sha256 {ARCHIVE_SHA256} model.h5 sha256 {H5_SHA256} "
-        f"window {TELEMANOM_WINDOW} {_choice_detail(choice)} "
-        f"shipped reconstruction has {RECONSTRUCTION_ROWS} rows and was not aligned to this test set"
-    )
-    add_detector("Telemanom-ESA", float(choice.val_f05), parameters, "", detail, val_alarms, test_alarms)
-    return ""
 
 
 def ensure_extracted(data_dir: Path, download: bool) -> Path:
@@ -676,6 +104,247 @@ def ensure_extracted(data_dir: Path, download: bool) -> Path:
         return mission
 
 
+def _load_telecommands(mission_dir: Path, train_index, test_index, derived: Path) -> dict:
+    path = derived / "mission1_tc_priority3_v1.npz"
+    if path.exists():
+        with np.load(path, allow_pickle=False) as blob:
+            names = [str(name) for name in blob["names"].tolist()]
+            loaded = {"names": names, "train": blob["train"], "test": blob["test"]}
+        print(f"loaded telecommands {path} columns {len(names)}", flush=True)
+        return loaded
+    matrix = telecommand_matrix(mission_dir, MISSION1, {"train": train_index, "test": test_index})
+    np.savez(path, names=np.array(matrix["names"]), train=matrix["values"]["train"], test=matrix["values"]["test"])
+    print(f"telecommands {len(matrix['names'])} missing {matrix['missing']}", flush=True)
+    return {"names": matrix["names"], "train": matrix["values"]["train"], "test": matrix["values"]["test"]}
+
+
+def _indicator(values: np.ndarray) -> np.ndarray:
+    if values.size == 0 or values.shape[1] == 0:
+        return np.zeros(len(values), dtype=bool)
+    return np.any(values != 0, axis=1)
+
+
+def _save_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def _mean_spread(scores: list[float]) -> tuple[float, float]:
+    array = np.asarray(scores, dtype=np.float64)
+    if len(array) == 0:
+        return 0.0, 0.0
+    if len(array) == 1:
+        return float(array[0]), 0.0
+    return float(array.mean()), float(array.std(ddof=1))
+
+
+def _extend(rows: list[ScoredRow], produced: list[ScoredRow]) -> list[ScoredRow]:
+    rows.extend(produced)
+    return produced
+
+
+def _score_split(
+    rows: list[ScoredRow],
+    detector: str,
+    split: str,
+    table: pd.DataFrame,
+    index: pd.DatetimeIndex,
+    alarms: np.ndarray,
+    parameters: int,
+    seed: str,
+    detail: str,
+    log_path: Path,
+    combined_events: bool,
+    anomaly_events: bool,
+) -> list[ScoredRow]:
+    return _extend(
+        rows,
+        rows_for_alarms(
+            detector, split, table, index, alarms, parameters, seed, detail, log_path,
+            combined_events=combined_events, anomaly_events=anomaly_events,
+        ),
+    )
+
+
+def _record_blocks(
+    rows: list[ScoredRow],
+    detector: str,
+    views: list[BlockView],
+    alarms: list[np.ndarray],
+    parameters: int,
+    seed: str,
+    detail: str,
+    log_path: Path,
+) -> float:
+    combined: list[float | None] = []
+    anomalies: list[float | None] = []
+    rare_hits = 0
+    rare_total = 0
+    anomaly_ids = 0
+    for view, block_alarms in zip(views, alarms):
+        produced = _score_split(
+            rows, detector, view.label, view.table, view.index, block_alarms, parameters, seed, detail, log_path,
+            view.has_combined(), view.has_anomalies(),
+        )
+        combined.append(produced[0].f05)
+        anomalies.append(produced[1].f05)
+        rare_hits += produced[0].rare_hits or 0
+        rare_total += produced[0].rare_total or 0
+        anomaly_ids += produced[0].anomalies or 0
+    combined_mean = mean_defined(combined)
+    rows.append(
+        ScoredRow(
+            detector, "walkforward", "combined", combined_mean, None, None, rare_hits, rare_total, anomaly_ids,
+            parameters, seed,
+            detail + f" mean of blocks with events; per block {combined}",
+            0,
+        )
+    )
+    rows.append(
+        ScoredRow(
+            detector, "walkforward", "anomalies", mean_defined(anomalies), None, None, rare_hits, rare_total,
+            anomaly_ids, parameters, seed,
+            detail + f" mean of blocks with anomalies; per block {anomalies}",
+            0,
+        )
+    )
+    print(f"{detector} walk-forward combined {combined_mean:.6g} anomalies {mean_defined(anomalies):.6g}", flush=True)
+    return combined_mean
+
+
+def _bundle(errors: np.ndarray, valid: np.ndarray, origin: int, view: BlockView, labels: np.ndarray):
+    local_end = view.end - origin
+    nominal = np.zeros(local_end, dtype=bool)
+    nominal[: view.start - origin] = np.all(labels[origin:view.start] == 0, axis=1)
+    nominal &= valid[:local_end]
+    return errors[:local_end], valid[:local_end], nominal
+
+
+def _fit_iqr(train_values, train_labels, views, tc_train, derived: Path, log_path: Path, use_cache: bool):
+    path = derived / f"stage2_iqr_v{SELECTION_VERSION}.json"
+    if use_cache and path.exists():
+        saved = json.loads(path.read_text())
+        print(f"loaded IQR selection {path}", flush=True)
+        return (
+            IQRSpec(**saved["global_spec"]),
+            IQRSpec(**saved["trailing_spec"]),
+            saved["suppress_family"],
+            int(saved["suppress_hold"]),
+        )
+    global_spec, global_mean, trailing_spec, trailing_mean = search_iqr(train_values, train_labels, views, log_path)
+    family = "trailing_iqr" if trailing_mean > global_mean else "global_iqr"
+    parent = trailing_spec if family == "trailing_iqr" else global_spec
+    parent_mean = trailing_mean if family == "trailing_iqr" else global_mean
+    block_alarms = [block_iqr_alarms(train_values, train_labels, view, parent) for view in views]
+    indicators = [_indicator(tc_train[view.start:view.end]) for view in views]
+    hold, _score = search_suppression(block_alarms, indicators, views, parent_mean, log_path)
+    _save_json(
+        path,
+        {
+            "global_spec": asdict(global_spec),
+            "trailing_spec": asdict(trailing_spec),
+            "global_mean": global_mean,
+            "trailing_mean": trailing_mean,
+            "suppress_family": family,
+            "suppress_hold": hold,
+        },
+    )
+    return global_spec, trailing_spec, family, hold
+
+
+def _tcn_choice(blocks, views, use_cache: bool, choice_path: Path, log_path: Path) -> FrozenError:
+    if use_cache and choice_path.exists():
+        choice = load_choice(choice_path)
+        print(f"loaded threshold {choice_path} search_f05 {choice.val_f05}", flush=True)
+        return choice
+    choice = search_error_thresholds(blocks, views, log_path)
+    save_choice(choice_path, choice)
+    return choice
+
+
+def _train_blocks(derived, values, labels, views, block_rows, n_targets, seed, config, use_cache, log_path):
+    name = config["name"]
+    window = config["window"]
+    dilations = config["dilations"]
+    packed = []
+    epochs = []
+    mses = []
+    for view in views:
+        path = derived / "stage2" / f"{name}_v{SELECTION_VERSION}_block{view.start}_seed{seed}.pt"
+        model, norm, epoch, mse = load_or_train(
+            path, values, labels, view.start, block_rows, n_targets, seed, window, dilations
+        )
+        packed.append(block_errors(model, norm, values, labels, view.start, view.end, window))
+        epochs.append(epoch)
+        mses.append(mse)
+        del model
+    choice_path = derived / "stage2" / f"{name}_v{SELECTION_VERSION}_seed{seed}.threshold.json"
+    choice = _tcn_choice(packed, views, use_cache, choice_path, log_path)
+    alarms = [
+        apply_error_choice(errors, valid, len(errors) - (view.end - view.start), choice, nominal)
+        for (errors, valid, nominal), view in zip(packed, views)
+    ]
+    return choice, alarms, epochs, mses
+
+
+def _final_tcn_alarms(derived, config, seed, train_values, train_labels, test_values, block_rows, choice):
+    n_targets = train_labels.shape[1]
+    path = derived / "stage2" / f"{config['name']}_v{SELECTION_VERSION}_final_seed{seed}.pt"
+    model, norm, epochs, mse = load_or_train(
+        path, train_values, train_labels, len(train_values), block_rows, n_targets, seed,
+        config["window"], config["dilations"],
+    )
+    joined = np.vstack([train_values, test_values])
+    cache = path.with_suffix(".errors.npz")
+    errors, valid = cached_series_errors(cache, model, norm, joined, config["window"])
+    fit = np.zeros(len(joined), dtype=bool)
+    fit[: len(train_values)] = np.all(train_labels == 0, axis=1)
+    alarms = apply_error_choice(errors, valid, len(train_values), choice, fit)
+    count = parameter_count(model)
+    del model, errors
+    return alarms, count, epochs, mse
+
+
+def _telemanom_blocks(derived, train_values, train_labels, views, use_cache, log_path):
+    archive = derived / "telemanom_esa_channels41_46.tar.gz"
+    try:
+        model, means, stds, digest = load_published(archive, derived / "telemanom_esa")
+    except TelemanomUnavailable as exc:
+        print(f"telemanom not run: {exc}", flush=True)
+        return None
+    if digest != ARCHIVE_SHA256:
+        print(f"telemanom archive hash {digest} did not match", flush=True)
+        return None
+    errors, valid, _scored_from = cached_errors(
+        derived / "telemanom_esa_walk_v2.npz", model, means, stds, train_values, views[0].start, max(ERROR_WINDOWS)
+    )
+    # cached_errors aligns errors[0] with origin = view.start - history - window.
+    series_origin = max(0, views[0].start - max(ERROR_WINDOWS) - TELEMANOM_WINDOW)
+    bundles = [_bundle(errors, valid, series_origin, view, train_labels) for view in views]
+    choice_path = derived / "stage2" / f"telemanom_esa_v{SELECTION_VERSION}.threshold.json"
+    choice = load_choice(choice_path) if use_cache and choice_path.exists() else search_error_thresholds(bundles, views, log_path)
+    if not choice_path.exists():
+        save_choice(choice_path, choice)
+    alarms = [
+        apply_error_choice(bundle[0], bundle[1], view.start - series_origin, choice, bundle[2])
+        for bundle, view in zip(bundles, views)
+    ]
+    return {
+        "model": model,
+        "means": means,
+        "stds": stds,
+        "parameters": keras_parameter_count(model),
+        "choice": choice,
+        "alarms": alarms,
+    }
+
+
+def _mark(rows: list[ScoredRow], name: str, flag: int) -> None:
+    for row in rows:
+        if row.detector == name and row.selected == 0:
+            row.selected = flag
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Score causal stage 2 detectors on Mission 1 lightweight.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -687,243 +356,271 @@ def main(argv: list[str] | None = None) -> int:
 
     torch.set_num_threads(4)
     mission_dir = ensure_extracted(args.data_dir, download=args.download)
-    cache_path = args.data_dir / "derived" / "mission1_lightweight_v1.npz"
-    prepared, labels = load_prepared(mission_dir, cache_path, args.use_cache, args.full_grid)
+    prepared, labels = load_prepared(
+        mission_dir, args.data_dir / "derived" / "mission1_lightweight_v1.npz", args.use_cache, args.full_grid
+    )
     train = prepared["train"]
     test = prepared["test"]
     channels = list(train["channels"])
     if channels != list(MISSION1.lightweight_channels):
         raise ValueError(f"channels are {channels}, expected the lightweight subset")
-
     derived = args.data_dir / "derived"
     log_path = derived / "stage2_affiliation.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    val_mask = validation_mask(train["index"], MISSION1.validation_start, MISSION1.test_split)
-    _require_suffix(val_mask)
-    fit_mask = ~val_mask
-    val_index = train["index"][val_mask]
-    val_scorer = SplitScorer(labels, val_index, channels, log_path)
-    test_scorer = SplitScorer(labels, test["index"], channels, log_path)
+
+    block_rows = block_length(train["index"], MISSION1.validation_start, MISSION1.test_split)
+    ranges = walk_forward_blocks(len(train["values"]), block_rows, BLOCK_COUNT)
+    views = build_blocks(labels, train["index"], channels, ranges)
     print(
-        f"fit rows {int(fit_mask.sum())} validation rows {int(val_mask.sum())} "
-        f"validation events {count_categories(val_scorer.table)} "
-        f"test events {count_categories(test_scorer.table)}",
+        f"walk-forward blocks {BLOCK_COUNT} of {block_rows} rows ending at the test split. "
+        "Each fence, threshold, and weight is fit only on rows before its block. "
+        "The score is the mean corrected event-wise F0.5 over blocks that contain an event of that mode. "
+        "N and the block length were fixed from the training calendar before this revision's test scores.",
         flush=True,
     )
+    for view in views:
+        print(
+            f"  {view.label} rows {view.end - view.start} anomalies {view.anomalies} rare {view.rare_nominal}",
+            flush=True,
+        )
 
     print("scoring Global STD5 gate", flush=True)
     means, stds = fit_means_stds(train["values"], train["labels"])
     std_alarms = predict(test["values"], means, stds, tol=5.0)
-    rows = _rows("Global STD5", "test", test_scorer.full(std_alarms), 0, "", "stage 1 gate, tol=5")
+    test_table = build_blocks(labels, test["index"], channels, [(0, len(test["index"]))])[0]
+    rows: list[ScoredRow] = []
+    _score_split(
+        rows, "Global STD5", "test", test_table.table, test["index"], std_alarms, 0, "",
+        "stage 1 gate, tol=5", log_path, True, True,
+    )
     gate_combined = next(row.f05 for row in rows if row.mode == "combined")
     gate_ok = float(gate_combined) == GATE_COMBINED
     print(f"GATE Global STD5 combined {gate_combined!r} expected {GATE_COMBINED!r} ok {gate_ok}", flush=True)
 
     tc = _load_telecommands(mission_dir, train["index"], test["index"], derived)
-    selection_path = derived / f"stage2_iqr_v{SELECTION_VERSION}.json"
-    grid_path = args.output_dir / "stage2_validation_grid.csv"
-    if args.use_cache and selection_path.exists():
-        saved = json.loads(selection_path.read_text())
-        global_spec = IQRSpec(**saved["global_spec"])
-        trailing_spec = IQRSpec(**saved["trailing_spec"])
-        global_val = float(saved["global_val"])
-        trailing_val = float(saved["trailing_val"])
-        suppress_family = saved["suppress_family"]
-        suppress_hold = int(saved["suppress_hold"])
-        suppress_val = float(saved["suppress_val"])
-        print(f"loaded IQR selection {selection_path}", flush=True)
-    else:
-        global_spec, global_val, trailing_spec, trailing_val, suppress_family, suppress_hold, suppress_val = search_iqr(
-            train, val_mask, val_scorer, tc["train"], grid_path
-        )
-        _save_json(
-            selection_path,
-            {
-                "global_spec": asdict(global_spec),
-                "trailing_spec": asdict(trailing_spec),
-                "global_val": global_val,
-                "trailing_val": trailing_val,
-                "suppress_family": suppress_family,
-                "suppress_hold": suppress_hold,
-                "suppress_val": suppress_val,
-            },
-        )
-
-    fitted = fit_quartiles(train["values"], train["labels"], fit_mask)
+    global_spec, trailing_spec, suppress_family, suppress_hold = _fit_iqr(
+        train["values"], train["labels"], views, tc["train"], derived, log_path, args.use_cache
+    )
     candidates: list[Candidate] = []
-    alarm_bank: dict[str, np.ndarray] = {}
+    test_alarms: dict[str, np.ndarray] = {}
+    frozen: list[dict] = []
 
-    def add_detector(detector: str, val_f05: float, parameters: int, seed: str, detail: str, val_alarms, test_alarms) -> None:
-        if len(val_alarms) != len(val_scorer.index) or len(test_alarms) != len(test_scorer.index):
-            raise ValueError(
-                f"{detector} alarm lengths val {len(val_alarms)} test {len(test_alarms)} "
-                f"do not match the split lengths {len(val_scorer.index)} and {len(test_scorer.index)}"
-            )
-        rows.extend(_rows(detector, "validation", val_scorer.full(val_alarms), parameters, seed, detail))
-        rows.extend(_rows(detector, "test", test_scorer.full(test_alarms), parameters, seed, detail))
-        candidates.append(Candidate(detector, val_f05, parameters, True))
-        alarm_bank[detector] = test_alarms
-        test_f05 = rows[-2].f05 if rows[-1].mode == "anomalies" else rows[-1].f05
-        print(f"{detector} val {val_f05:.6g} test combined {test_f05}", flush=True)
+    def add_iqr(name: str, spec: IQRSpec, extra: str = "") -> None:
+        alarms = [block_iqr_alarms(train["values"], train["labels"], view, spec) for view in views]
+        detail = (spec_label(spec) + " " + extra).strip()
+        score = _record_blocks(rows, name, views, alarms, 0, "", detail, log_path)
+        candidates.append(Candidate(name, score, 0, True, False))
+        frozen.append({"name": name, "kind": "iqr", "spec": spec, "detail": detail, "parameters": 0})
 
-    global_val_alarms = alarms_from_quartiles(train["values"][val_mask], fitted, global_spec)
-    global_test_alarms = alarms_from_quartiles(test["values"], fitted, global_spec)
-    add_detector("global_iqr", global_val, 0, "", _spec_label(global_spec), global_val_alarms, global_test_alarms)
-
-    trail_segment, trail_prefix = _history_segment(train["values"], val_mask, int(trailing_spec.window))
-    trail_val = _trailing_slice(trail_segment, trailing_spec, trail_prefix)
-    prefix = min(int(trailing_spec.window) - 1, len(train["values"]))
-    trail_input = np.vstack([train["values"][-prefix:], test["values"]])
-    trail_test = _trailing_slice(trail_input, trailing_spec, prefix)
-    add_detector("trailing_iqr", trailing_val, 0, "", _spec_label(trailing_spec), trail_val, trail_test)
-
+    add_iqr("global_iqr", global_spec)
+    add_iqr("trailing_iqr", trailing_spec)
     if suppress_hold > 0:
-        parent_val = global_val_alarms if suppress_family == "global_iqr" else trail_val
-        parent_test = global_test_alarms if suppress_family == "global_iqr" else trail_test
-        detail = f"suppress {suppress_family} hold={suppress_hold}"
-        add_detector(
-            "iqr_tc_suppress",
-            suppress_val,
-            0,
-            "",
-            detail,
-            _suppress(parent_val, _indicator(tc["train"])[val_mask], suppress_hold),
-            _suppress(parent_test, _indicator(tc["test"]), suppress_hold),
-        )
+        parent_name = suppress_family
+        parent = global_spec if parent_name == "global_iqr" else trailing_spec
+        alarms = [
+            suppress(block_iqr_alarms(train["values"], train["labels"], view, parent), _indicator(tc["train"][view.start:view.end]), suppress_hold)
+            for view in views
+        ]
+        detail = f"suppress {parent_name} hold={suppress_hold}"
+        score = _record_blocks(rows, "iqr_tc_suppress", views, alarms, 0, "", detail, log_path)
+        candidates.append(Candidate("iqr_tc_suppress", score, 0, True, False))
+        frozen.append({"name": "iqr_tc_suppress", "kind": "suppress", "spec": parent, "hold": suppress_hold, "detail": detail})
     else:
         print(f"telecommand suppression kept hold 0 on {suppress_family}", flush=True)
 
     n_targets = len(channels)
-    forecasters = []
-    for name, with_tc in (("tcn", False), ("tcn_tc", True)):
-        if with_tc and tc["train"].shape[1] == 0:
-            print("no priority>=3 telecommand columns, tcn_tc not trained", flush=True)
-            continue
-        for seed in SEEDS:
-            train_values = train["values"] if not with_tc else np.hstack([train["values"], tc["train"]])
-            weight_path = derived / "stage2" / f"{name}_v{SELECTION_VERSION}_seed{seed}.pt"
-            model, norm = _load_or_train(weight_path, train_values, train["labels"], fit_mask, val_mask, n_targets, seed)
-            choice_path = weight_path.with_suffix(".threshold.json")
-            if args.use_cache and choice_path.exists():
-                choice = FrozenError(**json.loads(choice_path.read_text()))
-                print(f"loaded threshold {choice_path} val_f05 {choice.val_f05}", flush=True)
-            else:
-                origin = int(np.flatnonzero(val_mask)[0])
-                # Errors on the training array, scored from the validation origin.
-                start = max(0, origin - max(ERROR_WINDOWS) - TCN_WINDOW)
-                errors, valid = absolute_errors(model, train_values[start:], norm, TCN_WINDOW)
-                choice = search_error_threshold(
-                    errors,
-                    valid,
-                    origin - start,
-                    np.all(train["labels"][val_mask] == 0, axis=1),
-                    lambda alarms: search_score(val_scorer, alarms),
-                    grid_path,
-                    f"{name}_seed{seed}",
-                )
-                _save_json(choice_path, asdict(choice))
-                del errors
-            forecasters.append(
-                {
-                    "name": name,
-                    "seed": seed,
-                    "model": model,
-                    "norm": norm,
-                    "choice": choice,
-                    "parameters": parameter_count(model),
-                    "with_tc": with_tc,
-                    "train_values": train_values,
-                }
-            )
+    trained: dict[tuple[str, int, bool], dict] = {}
 
-    for item in forecasters:
-        test_values = test["values"] if not item["with_tc"] else np.hstack([test["values"], tc["test"]])
-        train_values = item["train_values"]
-        detector = f"{item['name']}_seed{item['seed']}"
-        val_origin = int(np.flatnonzero(val_mask)[0])
-        val_alarms = _forecast_alarms(item["model"], item["norm"], train_values, val_origin, item["choice"])
-        joined = np.vstack([train_values, test_values])
-        test_alarms = _forecast_alarms(item["model"], item["norm"], joined, len(train_values), item["choice"])
-        add_detector(
-            detector,
-            float(item["choice"].val_f05),
-            item["parameters"],
-            str(item["seed"]),
-            _choice_detail(item["choice"]),
-            val_alarms,
-            test_alarms,
+    def train_one(config: dict, seed: int, with_tc: bool) -> dict:
+        key = (config["name"], seed, with_tc)
+        if key in trained:
+            return trained[key]
+        values = train["values"] if not with_tc else np.hstack([train["values"], tc["train"]])
+        label = config["name"] if not with_tc else config["name"] + "_tc"
+        choice, alarms, epochs, mses = _train_blocks(
+            derived, values, train["labels"], views, block_rows, n_targets, seed,
+            {**config, "name": label}, args.use_cache, log_path,
         )
-        del item["train_values"]
+        detail = (
+            f"window {config['window']} dilations {config['dilations']} hidden 16 kernel 5 "
+            f"epochs/block {epochs} val_mse/block {mses} steps/epoch 2048 max_epochs 40 patience 4 "
+            f"{choice_detail(choice)}"
+        )
+        # Parameter count is read from the final model. The block models share the architecture.
+        probe, _norm, _epochs, _mse = load_or_train(
+            derived / "stage2" / f"{label}_v{SELECTION_VERSION}_block{views[0].start}_seed{seed}.pt",
+            values, train["labels"], views[0].start, block_rows, n_targets, seed, config["window"], config["dilations"],
+        )
+        count = parameter_count(probe)
+        del probe
+        score = _record_blocks(rows, f"{label}_seed{seed}", views, alarms, count, str(seed), detail, log_path)
+        item = {
+            "config": {**config, "name": label},
+            "seed": seed,
+            "with_tc": with_tc,
+            "choice": choice,
+            "detail": detail,
+            "parameters": count,
+            "val_f05": score,
+            "values_are_tc": with_tc,
+        }
+        trained[key] = item
+        candidates.append(Candidate(f"{label}_seed{seed}", score, count, True, True))
+        return item
 
-    for family in ("tcn", "tcn_tc"):
+    seed0 = [train_one(config, 0, False) for config in CONFIGS]
+    winner_config = min(seed0, key=lambda item: (-item["val_f05"], item["parameters"], item["config"]["name"]))
+    print(f"walk-forward selected TCN architecture {winner_config['config']['name']}", flush=True)
+    for seed in SEEDS[1:]:
+        train_one(winner_config["config"], seed, False)
+    tc_seed0 = None
+    if tc["train"].shape[1] > 0:
+        tc_seed0 = train_one(winner_config["config"], 0, True)
+        if tc_seed0["val_f05"] > winner_config["val_f05"]:
+            for seed in SEEDS[1:]:
+                train_one(winner_config["config"], seed, True)
+        else:
+            print("telecommand inputs did not beat the same architecture without them; other TC seeds were not trained", flush=True)
+    else:
+        print("no priority>=3 telecommand columns", flush=True)
+
+    telemanom = _telemanom_blocks(derived, train["values"], train["labels"], views, args.use_cache, log_path)
+    if telemanom is not None:
+        detail = (
+            f"{TELEMANOM_SOURCE} license {TELEMANOM_LICENSE} archive sha256 {ARCHIVE_SHA256} "
+            f"model.h5 sha256 {H5_SHA256} window {TELEMANOM_WINDOW} {choice_detail(telemanom['choice'])} "
+            "Weights were trained on Mission 1 data that includes these blocks, so this mean holds out "
+            "the threshold only and the model is excluded from selection. "
+            f"Shipped reconstruction has {RECONSTRUCTION_ROWS} rows and was not aligned to this test."
+        )
+        score = _record_blocks(
+            rows, "Telemanom-ESA", views, telemanom["alarms"], telemanom["parameters"], "", detail, log_path
+        )
+        candidates.append(Candidate("Telemanom-ESA", score, telemanom["parameters"], False, False))
+        frozen.append({"name": "Telemanom-ESA", "kind": "telemanom", "choice": telemanom["choice"], "detail": detail, "parameters": telemanom["parameters"]})
+
+    print("test pass for frozen candidates", flush=True)
+    for item in frozen:
+        if item["kind"] == "iqr":
+            alarms = test_iqr_alarms(train["values"], train["labels"], test["values"], item["spec"])
+        elif item["kind"] == "suppress":
+            parent = test_iqr_alarms(train["values"], train["labels"], test["values"], item["spec"])
+            alarms = suppress(parent, _indicator(tc["test"]), item["hold"])
+        elif item["kind"] == "telemanom":
+            joined = np.vstack([train["values"], test["values"]])
+            errors, valid, _from = cached_errors(
+                derived / "telemanom_esa_test_errors_v1.npz",
+                telemanom["model"], telemanom["means"], telemanom["stds"], joined, len(train["values"]), max(ERROR_WINDOWS),
+            )
+            series_origin = max(0, len(train["values"]) - max(ERROR_WINDOWS) - TELEMANOM_WINDOW)
+            fit = np.zeros(len(errors), dtype=bool)
+            fit[: len(train["values"]) - series_origin] = np.all(train["labels"][series_origin:] == 0, axis=1)
+            alarms = apply_error_choice(errors, valid, len(train["values"]) - series_origin, item["choice"], fit)
+        else:
+            raise ValueError(item["kind"])
+        _score_split(
+            rows, item["name"], "test", test_table.table, test["index"], alarms,
+            item.get("parameters", 0), "", item["detail"], log_path, True, True,
+        )
+        test_alarms[item["name"]] = alarms
+        print(f"{item['name']} test combined {rows[-2].f05}", flush=True)
+
+    for item in trained.values():
+        train_values = train["values"] if not item["with_tc"] else np.hstack([train["values"], tc["train"]])
+        test_values = test["values"] if not item["with_tc"] else np.hstack([test["values"], tc["test"]])
+        alarms, count, epochs, mse = _final_tcn_alarms(
+            derived, item["config"], item["seed"], train_values, train["labels"], test_values, block_rows, item["choice"]
+        )
+        detail = item["detail"] + f" final model epochs {epochs} val_mse {mse} fit before the last training block"
+        name = f"{item['config']['name']}_seed{item['seed']}"
+        _score_split(
+            rows, name, "test", test_table.table, test["index"], alarms, count, str(item["seed"]), detail, log_path, True, True
+        )
+        test_alarms[name] = alarms
+        print(f"{name} test combined {rows[-2].f05}", flush=True)
+
+    for family in sorted({item["config"]["name"] for item in trained.values()}):
         family_rows = [row for row in rows if row.detector.startswith(family + "_seed") and row.split == "test"]
-        if not family_rows:
+        seeds = sorted({row.seed for row in family_rows})
+        if len(seeds) < 2:
             continue
         for mode in ("combined", "anomalies"):
             scores = [float(row.f05) for row in family_rows if row.mode == mode and row.f05 is not None]
-            if not scores:
-                continue
             mean, spread = _mean_spread(scores)
             hits = [row.rare_hits for row in family_rows if row.mode == mode]
             rows.append(
                 ScoredRow(
-                    detector=f"{family}_mean",
-                    split="test",
-                    mode=mode,
-                    f05=mean,
-                    precision=None,
-                    recall=None,
-                    rare_hits=None,
-                    rare_total=family_rows[0].rare_total,
-                    anomalies=family_rows[0].anomalies,
-                    parameters=family_rows[0].parameters,
-                    seed="0,1,2",
-                    detail=f"mean of seeds; sample std {spread!r}; rare hits per seed {hits}",
-                    selected=0,
+                    f"{family}_mean", "test", mode, mean, None, None, None,
+                    family_rows[0].rare_total, family_rows[0].anomalies, family_rows[0].parameters,
+                    ";".join(seeds), f"mean of seeds; sample std {spread!r}; rare hits per seed {hits}", 0,
                 )
             )
 
-    telemanom_note = _add_telemanom(
-        add_detector,
-        derived,
-        train,
-        test,
-        val_mask,
-        val_scorer,
-        grid_path,
-        args.use_cache,
-    )
-
     chosen = choose_candidate(candidates)
-    for row in rows:
-        if row.detector == chosen.name:
-            row.selected = 1
-    score_path = derived / "mission1_lightweight_stage2_scores.csv"
-    write_scores(score_path, alarm_bank[chosen.name])
+    neural = choose_neural(candidates)
+    _mark(rows, chosen.name, 1)
+    if neural.name != chosen.name:
+        _mark(rows, neural.name, 2)
+    write_scores(derived / "mission1_lightweight_stage2_scores.csv", test_alarms[chosen.name])
+    write_scores(derived / "mission1_lightweight_stage2_neural_scores.csv", test_alarms[neural.name])
     print(
-        f"selected {chosen.name} validation combined {chosen.val_f05!r} parameters {chosen.parameters}",
+        f"selected {chosen.name} walk-forward combined {chosen.val_f05!r} parameters {chosen.parameters}",
         flush=True,
     )
-    print(f"wrote {score_path}", flush=True)
+    print(
+        f"neural target {neural.name} walk-forward combined {neural.val_f05!r} parameters {neural.parameters}",
+        flush=True,
+    )
 
     table_path = args.output_dir / "stage2_results.csv"
     table_path.write_text(render_table(rows) + "\n")
-    print(f"wrote {table_path} before reference probes", flush=True)
+    print(f"wrote {table_path} before reference models", flush=True)
 
-    if telemanom_note:
+    rows.append(ScoredRow("pruned Telemanom-ESA", "test", "combined", None, None, None, None, None, None, None, "", PRUNED_REASON, 0))
+    try:
+        span_start = max(0, views[0].start - max(ERROR_WINDOWS))
+        context_start = max(0, span_start - CHRONOS_CONTEXT)
+        joined = np.vstack([train["values"], test["values"]])
+        chronos = run_chronos(joined[context_start:], len(test["index"]), derived / "chronos2_small_v2.npz")
+        if chronos["status"] != "ran":
+            rows.append(
+                ScoredRow(
+                    "Chronos-2", "test", "combined", None, None, None, None, None, None, None, "",
+                    "not_run " + chronos["reason"], 0,
+                )
+            )
+        else:
+            errors = chronos["errors"]
+            valid = chronos["valid"]
+            bundles = [_bundle(errors, valid, context_start, view, train["labels"]) for view in views]
+            choice_path = derived / "stage2" / "chronos2_small_v2.threshold.json"
+            choice = load_choice(choice_path) if args.use_cache and choice_path.exists() else search_error_thresholds(bundles, views, log_path)
+            if not choice_path.exists():
+                save_choice(choice_path, choice)
+            block_alarms = [
+                apply_error_choice(bundle[0], bundle[1], view.start - context_start, choice, bundle[2])
+                for bundle, view in zip(bundles, views)
+            ]
+            detail = chronos["reason"] + " " + choice_detail(choice) + " Point forecast is the quantile closest to 0.5. Not an on-board candidate."
+            _record_blocks(rows, "Chronos-2-small", views, block_alarms, 0, "", detail, log_path)
+            fit = np.zeros(len(errors), dtype=bool)
+            train_local = len(train["values"]) - context_start
+            fit[:train_local] = np.all(train["labels"][context_start:] == 0, axis=1)
+            alarms = apply_error_choice(errors, valid, train_local, choice, fit)
+            _score_split(
+                rows, "Chronos-2-small", "test", test_table.table, test["index"], alarms, 0, "", detail, log_path, True, True
+            )
+            print(f"Chronos-2-small test combined {rows[-2].f05}", flush=True)
+    except Exception as exc:
         rows.append(
             ScoredRow(
-                "Telemanom-ESA", "test", "combined", None, None, None, None, None, None, None, "",
-                "not_run " + telemanom_note, 0,
+                "Chronos-2", "test", "combined", None, None, None, None, None, None, None, "",
+                "not_run " + str(exc), 0,
             )
         )
-    chronos = chronos_report(len(test["index"]))
-    rows.append(
-        ScoredRow(
-            "Chronos-2", "test", "combined", None, None, None, None, None, None, None, "",
-            "not_run " + chronos["reason"], 0,
-        )
-    )
+        print(f"chronos not run: {exc}", flush=True)
+
     table = render_table(rows)
     print(table, flush=True)
     table_path.write_text(table + "\n")

@@ -34,16 +34,18 @@ Published Mission 1 lightweight corrected event-wise F0.5, from the DMLR paper (
 | Global STD5 | anomalies only | 0.211 | 0.2113638887 |
 | Global STD3 | combined | 0.001 | 0.0010811798 |
 | Global STD3 | anomalies only | <0.001 | 0.0003478250 |
-| Telemanom-ESA | combined | 0.178 | 0.0256737299 |
-| Telemanom-ESA | anomalies only | 0.090 | 0.0048694982 |
+| Telemanom-ESA | combined | 0.178 | 0.0818580257 |
+| Telemanom-ESA | anomalies only | 0.090 | 0.0138082490 |
 | Pruned Telemanom-ESA | combined | 0.786 | not run |
 | Pruned Telemanom-ESA | anomalies only | 0.968 | not run |
-| Trailing IQR (selected) | combined | — | 0.3998726166 |
-| Trailing IQR (selected) | anomalies only | — | 0.3075792510 |
+| Trailing IQR (selected) | combined | — | 0.5437977117 |
+| Trailing IQR (selected) | anomalies only | — | 0.2246167628 |
+| TCN window 253, seed 0 (neural target) | combined | — | 0.0233970742 |
+| TCN window 253, seed 0 (neural target) | anomalies only | — | 0.0036819253 |
 
-The lightweight test set, after the benchmark's fully-inside time filter and the channel filter, has 29 anomalies and 36 rare nominal events. Global STD5 raised an alarm inside 4 of those 36. The selected stage 2 detector, a trailing IQR on the sum of channels 41–46, raised one inside 6 of 36. Its test combined score is 0.39987261659698053. That detector was chosen because its validation combined score, 0.7142857142857143, was the best in the pool. The validation tail has only 3 events, and that score is one rare-event hit with both anomalies missed. The test set was not used to choose it.
+The lightweight test set, after the benchmark's fully-inside time filter and the channel filter, has 29 anomalies and 36 rare nominal events. Global STD5 raised an alarm inside 4 of those 36. The selected stage 2 detector is a trailing IQR on the sum of channels 41–46 (window 20160, multiplier 6). It was chosen by a walk-forward mean inside the training year before 2007-01-01, not by the test set. That mean is 0.5158693034304832. On the test set it scores 0.5437977117460051 combined and 0.22461676276390555 anomalies-only, with an alarm inside 17 of 36 rare nominal events.
 
-Stage 2 also trains a small causal TCN (3190 parameters, or 4070 with priority ≥ 3 telecommands) for three seeds. Adding those telecommand indicators did not raise the validation score above the trailing IQR. It did lower the TCN's rare-nominal test hits (11–15 of 36, against 18–35 without the commands). The published Telemanom-ESA weights were downloaded with no Kaggle login and scored with a causal threshold. That run is not the benchmark's own 0.178: the threshold is ours, and the shipped reconstruction file is a different, shorter series. Pruned Telemanom-ESA was not run. Chronos-2 was not run. The full table, seeds, and rare-nominal counts are in [results/stage2_results.csv](results/stage2_results.csv). The design record is [docs/design/stage2.md](docs/design/stage2.md).
+The neural model for the next stage is the long causal TCN, seed 0, 7078 parameters, window 253. Its walk-forward combined score is 0.23908347757130208, the best of the neural pool. Three seeds of that network have test combined mean 0.08343506260627677 and sample standard deviation 0.07460672591436934. Seed 1's test score is higher than seed 0's and was not used to pick the target. Pruned Telemanom-ESA was not run, because its published threshold looks ahead. Chronos-2-small was timed and then scored as an offline reference. The full table is in [results/stage2_results.csv](results/stage2_results.csv). The design record, including what this revision changed, is [docs/design/stage2.md](docs/design/stage2.md).
 
 ```bash
 python -m pipeline.stage2 --data-dir data
