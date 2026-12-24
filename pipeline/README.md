@@ -8,4 +8,6 @@
 
 `python -m pipeline.stage4` builds the RISC-V firmware, runs the integer TCN in QEMU, checks bit-exact parity with the Stage 3 integer kernel, and writes the stage 4 score table.
 
+`python -m pipeline.stage5` checks the stage 1 gate, audits the committed stage tables, writes `results/final_summary.csv`, and writes a format-checked score file. It does not upload that file.
+
 Put downloads in `data/` at the repository root. That directory is gitignored.

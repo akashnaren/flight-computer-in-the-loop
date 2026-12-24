@@ -9,4 +9,4 @@ make -C emulator
 python -m pipeline.stage4 --data-dir data
 ```
 
-The firmware uses static allocation only. Weights come from `quantization/headers/`. The linker keeps code, BSS, and the stack inside `0x80000000`–`0x81000000`. Mission samples are loaded at `0x82000000` so the downward-growing stack cannot overwrite them. Design notes are in `docs/design/stage4.md`.
+The firmware uses static allocation only. Weights come from `quantization/headers/`. The linker keeps code, BSS, and the stack inside `0x80000000`–`0x81000000`. Mission samples are loaded at `0x82000000` so the downward-growing stack cannot overwrite them. `PHDRS` splits the image into an RX text segment and an RW data segment. Design notes are in `docs/design/stage4.md`.

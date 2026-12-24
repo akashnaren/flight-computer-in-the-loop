@@ -55,20 +55,20 @@ ELF sections from `riscv64-unknown-elf-size -A`:
 | `.data` | 0 |
 | `.bss` | 1156388 |
 
-Static RAM reported by the pipeline is `.data + .bss` = 1156388 bytes. Most of `.bss` is the IQR windows. The TCN state is small beside that. The 16M linker window also holds the stack; that stack is not included in the 1156388 figure.
+Static RAM reported by the pipeline is `.data + .bss` = 1156388 bytes. Of that, `g_tcn` is 27392 bytes and the IQR symbols are 1128996 bytes. TCN-only static RAM, combined `.bss` minus the IQR symbols, is 27392 bytes. The 16M linker window also holds the stack; that stack is not included in the 1156388 figure.
 
-QEMU bulk run on 14728322 joined rows:
+QEMU bulk run on 14728322 joined rows. The first Stage 4 merge measured 69557.17040148906 cycles/sample. The Stage 5 re-run after the linker `PHDRS` split measured:
 
 | Quantity | Value |
 | --- | ---: |
-| cycles total | 1024460403082 |
-| instructions total | 1025479403416 |
-| cycles / sample | 69557.17040148906 |
-| instructions / sample | 69626.35685287163 |
-| projected latency at 50 MHz | 0.001391143408029781 s |
-| margin vs 30 s cadence at 50 MHz | 21564.994541064432 |
-| projected latency at 100 MHz | 0.0006955717040148905 s |
-| margin vs 30 s cadence at 100 MHz | 43129.989082128865 |
+| cycles total | 1037764456034 |
+| instructions total | 1037877359054 |
+| cycles / sample | 70460.46766454454 |
+| instructions / sample | 70468.13337283093 |
+| projected latency at 50 MHz | 0.001409209353290891 s |
+| margin vs 30 s cadence at 50 MHz | 21288.53312670808 |
+| projected latency at 100 MHz | 0.0007046046766454455 s |
+| margin vs 30 s cadence at 100 MHz | 42577.06625341616 |
 
 The projected latency is far below the 30-second telemetry cadence on both clocks. That margin uses the QEMU instruction-like cycle counter. A real flight CPU with caches, wait states, and a different ISA will not match these numbers.
 
@@ -95,5 +95,5 @@ These match the Stage 3 int8 PTQ figures. The literal table is `results/stage4_r
 - int4 was checked for slice parity only. The scored Stage 4 detector is int8.
 - Trailing IQR is implemented and host-checked. It is not the scored Stage 4 detector.
 - Soft-float `double` is used to turn each raw sample into int8 codes. The convolution itself stays integer.
-- The GNU linker warns that the ELF has a LOAD segment with RWX permissions. The image still runs on QEMU and Renode virt.
+- Stage 5 split the ELF into an RX `LOAD` and an RW `LOAD` with linker `PHDRS`. The Stage 4 image as first merged had one RWX `LOAD`.
 - UART is a lab console on the virt machines. It is not a spacecraft bus model.

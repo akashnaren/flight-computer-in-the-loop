@@ -49,6 +49,18 @@ def _build() -> None:
     subprocess.run(["make", "-C", str(ROOT / "emulator"), "host", "riscv"], check=True)
 
 
+IQR_BSS_SYMBOLS = (
+    "g_ring",
+    "g_sorted",
+    "g_count",
+    "g_pos",
+    "g_hist",
+    "g_hist_pos",
+    "g_extend_left",
+)
+TCN_BSS_SYMBOLS = ("g_tcn",)
+
+
 def _elf_sections(elf: Path) -> dict[str, int]:
     text = subprocess.check_output(["riscv64-unknown-elf-size", "-A", str(elf)], text=True)
     sizes = {".text": 0, ".rodata": 0, ".data": 0, ".bss": 0}
@@ -57,6 +69,47 @@ def _elf_sections(elf: Path) -> dict[str, int]:
         if len(parts) >= 2 and parts[0] in sizes:
             sizes[parts[0]] = int(parts[1])
     return sizes
+
+
+def elf_symbol_sizes(elf: Path) -> dict[str, int]:
+    text = subprocess.check_output(["riscv64-unknown-elf-nm", "-S", str(elf)], text=True)
+    sizes: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            sizes[parts[3]] = int(parts[1], 16)
+        elif len(parts) == 3:
+            sizes[parts[2]] = 0
+    return sizes
+
+
+def firmware_ram(elf: Path) -> dict[str, int]:
+    """Static RAM of the combined image, plus TCN-only and IQR BSS."""
+    sections = _elf_sections(elf)
+    symbols = elf_symbol_sizes(elf)
+    combined = sections[".data"] + sections[".bss"]
+    tcn_state = sum(symbols.get(name, 0) for name in TCN_BSS_SYMBOLS)
+    iqr_state = sum(symbols.get(name, 0) for name in IQR_BSS_SYMBOLS)
+    return {
+        "text": sections[".text"],
+        "rodata": sections[".rodata"],
+        "data": sections[".data"],
+        "bss": sections[".bss"],
+        "combined_static_ram": combined,
+        "tcn_state": tcn_state,
+        "iqr_state": iqr_state,
+        "tcn_only_static_ram": combined - iqr_state,
+    }
+
+
+def load_segment_flags(elf: Path) -> list[str]:
+    text = subprocess.check_output(["riscv64-unknown-elf-readelf", "-l", str(elf)], text=True)
+    flags: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "LOAD" and len(parts) >= 8:
+            flags.append(" ".join(parts[6:-1]))
+    return flags
 
 
 def _errors_from_heads(graph, values: np.ndarray, heads: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -138,13 +191,20 @@ def main(argv: list[str] | None = None) -> int:
 
     print("building firmware", flush=True)
     _build()
-    sections = _elf_sections(ELF)
-    static_ram = sections[".data"] + sections[".bss"]
+    ram = firmware_ram(ELF)
+    flags = load_segment_flags(ELF)
     print(
-        f"ELF .text {sections['.text']} .rodata {sections['.rodata']} "
-        f".data {sections['.data']} .bss {sections['.bss']} static_ram {static_ram}",
+        f"ELF .text {ram['text']} .rodata {ram['rodata']} "
+        f".data {ram['data']} .bss {ram['bss']} static_ram {ram['combined_static_ram']}",
         flush=True,
     )
+    print(
+        f"RAM tcn_state {ram['tcn_state']} iqr_state {ram['iqr_state']} "
+        f"tcn_only_static_ram {ram['tcn_only_static_ram']} "
+        f"combined_static_ram {ram['combined_static_ram']}",
+        flush=True,
+    )
+    print(f"LOAD_FLAGS {' '.join(flags)}", flush=True)
 
     mission_dir = ensure_extracted(args.data_dir, download=args.download)
     prepared, labels = load_prepared(
