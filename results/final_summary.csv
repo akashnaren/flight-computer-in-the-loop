@@ -1,0 +1,13 @@
+item,kind,combined_f05,anomalies_f05,rare_hits,rare_total,parameters,source,notes
+Global STD5,detector,0.25268680372486935,0.21136388870820877,4,36,0,stage1+stage2,stage1 printed 0.2526868037 / 0.2113638887; gate 0.25268680372486935
+trailing_iqr,detector,0.5437977117460051,0.22461676276390555,17,36,0,stage2_results.csv,stage 2 selected detector
+Telemanom-ESA,detector,0.08185802571735683,0.013808248994046422,27,36,84220,stage2_results.csv,published weights; causal threshold
+Chronos-2-small,detector,0.040161155528262237,0.00851939840183502,31,36,0,stage2_results.csv,offline reference; not on-board
+tcn_w253_seed0,detector,0.023397074243605164,0.003681925329386188,22,36,7078,stage2_results.csv,fp32 TCN; stage 3 neural target
+tcn_w253_seed0_fp32,detector,0.023397074243605164,0.003681925329386188,22,36,7078,stage3_results.csv,fp32 TCN reproduced in stage 3
+tcn_int8_ptq,detector,0.13213662427737718,0.0628360107766549,6,36,7078,stage3_results.csv,int8 PTQ TCN
+tcn_int4_weights,detector,0.12400787828895933,0.1237758224554186,1,36,7078,stage3_results.csv,int4 weights; int8 activations
+tcn_int8_qemu,detector,0.13213662427737718,0.0628360107766549,6,36,7078,stage4_results.csv,QEMU RV32IM int8 TCN
+Renode parity,check,,,,,,docs/design/stage4.md,stage 4 recorded RENODE_HEAD_MISMATCH 0 of 600000 on five 20000-row int8 slices
+firmware_ram,footprint,,,,,,emulator/out/stage4_rv32.elf,tcn_only_static_ram 27392; combined_static_ram 1156388; LOAD R E RW
+kaggle_submission,artifact,0.5437977117460051,0.22461676276390555,17,36,0,data/derived/mission1_lightweight_kaggle_submission.csv,headerless 7364161x6; alarms 132378; sha256 b7d6dd7cb30ae62c88592e1804e9099c6a225942f14b020ebbbe24240ce97d8e; not uploaded
