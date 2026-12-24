@@ -4,4 +4,6 @@
 
 `python -m pipeline.stage2` reuses that cache, checks the Global STD5 gate, and writes the stage 2 detector table. Thresholds are chosen on walk-forward blocks inside the training period.
 
+`python -m pipeline.stage3` loads the stage 2 neural target, quantizes it, and writes the stage 3 score table.
+
 Put downloads in `data/` at the repository root. That directory is gitignored.

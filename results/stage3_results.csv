@@ -1,0 +1,11 @@
+detector,split,mode,f05,precision,recall,rare_hits,rare_total,anomalies,parameters,seed,detail,selected
+Global STD5,test,combined,0.25268680372486935,0.2882207712415076,0.16923076923076924,4,36,29,0,0,stage 1 gate; tol=5,0
+Global STD5,test,anomalies,0.21136388870820877,0.20499124371722194,0.2413793103448276,4,36,29,0,0,stage 1 gate; tol=5,0
+tcn_w253_seed0_fp32,test,combined,0.023397074243605164,0.018939220569777683,0.4,22,36,29,7078,0,window 253 dilations (1; 2; 4; 8; 16; 32) epochs 19 val_mse 0.12308315932750702 static q=0.9995 k=3 ext=10,0
+tcn_w253_seed0_fp32,test,anomalies,0.003681925329386188,0.0029613502959716393,0.13793103448275862,22,36,29,7078,0,window 253 dilations (1; 2; 4; 8; 16; 32) epochs 19 val_mse 0.12308315932750702 static q=0.9995 k=3 ext=10,0
+tcn_int8_ptq,test,combined,0.13213662427737718,0.12763395544170938,0.15384615384615385,6,36,29,7078,0,symmetric per-channel weights; per-tensor activations; qmax 127; calibration windows 20000,0
+tcn_int8_ptq,test,anomalies,0.0628360107766549,0.05530804735807407,0.13793103448275862,6,36,29,7078,0,symmetric per-channel weights; per-tensor activations; qmax 127; calibration windows 20000,0
+tcn_int4_weights,test,combined,0.12400787828895933,0.14641278288801046,0.07692307692307693,1,36,29,7078,0,int4 per-channel weights qmax 7; int8 activations,0
+tcn_int4_weights,test,anomalies,0.1237758224554186,0.12067962710769346,0.13793103448275862,1,36,29,7078,0,int4 per-channel weights qmax 7; int8 activations,0
+tcn_int4_weights_acts,test,combined,0.0008401402687441602,0.0006723946679138298,0.4,20,36,29,7078,0,int4 weights and int4 activations; qmax 7,0
+tcn_int4_weights_acts,test,anomalies,0.00019403533335890115,0.00015525738792550938,0.20689655172413793,20,36,29,7078,0,int4 weights and int4 activations; qmax 7,0
