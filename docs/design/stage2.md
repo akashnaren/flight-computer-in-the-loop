@@ -191,9 +191,9 @@ A from-scratch training run was timed and not started. A PyTorch stand-in of one
 
 **Choice.** Among detectors that ran and are on-board, pick the highest validation combined corrected event-wise F0.5. Break ties by fewer parameters, then by name ascending. Test scores are not attributes of the candidate. Chronos-2 is excluded. The mean of the TCN seeds is a report, not a candidate. The chosen detector's test alarms are the score file `data/derived/mission1_lightweight_stage2_scores.csv` (headerless, one 0/1 column per channel).
 
-The rule selected `trailing_iqr`: sum, alpha = beta = 6, window 20160, `k = 3`, extend 0, validation combined F0.5 `0.7142857142857143`, 0 learned parameters. Telemanom-ESA's validation combined F0.5 is `0.7142365437020481`, which is lower, so it does not replace the IQR. Both numbers are the "hit the one rare validation event, miss both anomalies" outcome. Trailing IQR has precision 1. Telemanom-ESA has precision `0.9998795382893495`. Anomalies-only validation F0.5 is 0 for both. The test scores were not used to select. For the selected IQR they are combined `0.39987261659698053` and anomalies-only `0.3075792510393329`, with alarms inside 6 of 36 rare nominal test events.
+The first revision selected `trailing_iqr` on the single validation tail: sum, alpha = beta = 6, window 20160, `k = 3`, extend 0, validation combined F0.5 `0.7142857142857143`, 0 learned parameters. That tail had three events. The revision section at the top of this note replaces that ranking. The current winner is still `trailing_iqr`, now sum, alpha = beta = 6, window 20160, `k = 1`, extend 2, walk-forward combined 0.5158693034304832. Test combined 0.5437977117460051, anomalies-only 0.22461676276390555, rare hits 17/36. The first-revision test figures 0.39987261659698053 / 0.3075792510393329 / 6 of 36 belong to the old `k = 3`, extend 0 fence and are not the current scores.
 
-The highest-scoring neural model under the same rule is Telemanom-ESA (84220 parameters). It is an LSTM, which is a worse quantization target than the TCN, and its test combined F0.5 is `0.02567372986441384`. The best TCN is `tcn_tc_seed0` (validation combined `0.3332887864207306`, 4070 parameters). Among seeds with no telecommand input, `tcn_seed2` is the best (validation combined `0.33326549934991656`, 3190 parameters). Those test scores are much worse than the validation scores. Stage 3 has no weights to quantize for the selected IQR rule. The TCN runner-up is the small convolutional model that stage can shrink. It was not promoted after seeing the test set.
+The neural target for stage 3 is `tcn_w253_seed0` (7078 parameters), walk-forward combined 0.23908347757130208, test combined 0.023397074243605164, anomalies-only 0.003681925329386188, rare hits 22/36. Telemanom-ESA stays in the table and out of selection.
 
 **Alternatives.** Picking by test F0.5 was rejected. Picking the neural model because it can be quantized, despite a worse validation score, was rejected. The rule is the validation score. Averaging the three TCN seeds into one candidate was rejected. Each seed has its own threshold.
 
@@ -228,10 +228,10 @@ The highest-scoring neural model under the same rule is Telemanom-ESA (84220 par
 - The TCN error grid stops at alpha 3.5. Chatter above that was not given a wider fence after the fact.
 - Telemanom-ESA was not trained here. The published reconstruction file was not scored. Pruned Telemanom-ESA was not run. The published 0.178 and 0.786 are context, not this table's "ours" column.
 - v1 and v2 series files were not byte-compared.
-- Chronos-2 was not timed and was not run.
+- Chronos-2 (`amazon/chronos-2`) was timed and not scored: 0.1636 s/block projects to 5.23 hours, above the 2 hour cutoff. `autogluon/chronos-2-small` was scored on the full span. Test combined 0.040161155528262237, anomalies-only 0.00851939840183502, rare hits 31/36. The first-revision Chronos section below still records the unrun plan; the revision is the measured result.
 - Rare-event classes seen in training (Appendix C.2.5) are still not counted.
 - The copied affiliation sources still emit `SyntaxWarning` on Python 3.12. Those files were not edited.
-- Stage 3 has nothing to quantize for the selected IQR rule. Telemanom-ESA is the highest-scoring neural model and is an LSTM. The small TCN is the convolutional runner-up. Neither was selected.
+- Stage 3 has nothing to quantize for the selected IQR rule. The neural target is `tcn_w253_seed0` (7078 parameters), chosen by walk-forward mean, not by the test score.
 
 ## What the run measured
 
@@ -241,11 +241,11 @@ Command, from the repository root:
 python -m pipeline.stage2 --data-dir data
 ```
 
-The stage 1 cache loaded. Fit rows 7099200, validation rows 264961, validation events 2 anomalies and 1 rare nominal, test events 29 anomalies and 36 rare nominal. Global STD5 combined was `0.25268680372486935` (`GATE_OK True`). Eleven priority ≥ 3 telecommands, none missing. The command exited 0. The literal table is `results/stage2_results.csv`. `selected` is 1 only on `trailing_iqr`.
+The current measured table is `results/stage2_results.csv`. The first-revision single-tail numbers below are kept only as the historical record of that run. Where they disagree with the revision section, the revision is current: trailing IQR test combined 0.5437977117460051, anomalies-only 0.22461676276390555, rare hits 17/36; Chronos-2-small test combined 0.040161155528262237, anomalies-only 0.00851939840183502, rare hits 31/36.
 
-Telemanom-ESA used the published weights, static quantile 0.999 on nominal validation errors, then `k = 3` and extend 10. Validation combined F0.5 `0.7142365437020481` (precision `0.9998795382893495`, recall `0.3333333333333333`, anomalies-only 0, rare hit 1/1). Test combined `0.02567372986441384`, anomalies-only `0.004869498206865647`, rare nominal hits 22/36. That validation score loses to trailing IQR. The shipped 521280-row reconstruction was not scored.
+The stage 1 cache loaded. Fit rows 7099200, validation rows 264961, validation events 2 anomalies and 1 rare nominal, test events 29 anomalies and 36 rare nominal. Global STD5 combined was `0.25268680372486935` (`GATE_OK True`). Eleven priority ≥ 3 telecommands, none missing. The command exited 0. `selected` is 1 only on `trailing_iqr`.
 
-IQR and TCN, both scoring modes, unmodified `ESAScores`:
+First revision, single validation tail, unmodified `ESAScores`:
 
 | Detector | Split | Combined F0.5 | Anomalies-only F0.5 | Rare nominal hits | Parameters |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -265,8 +265,16 @@ IQR and TCN, both scoring modes, unmodified `ESAScores`:
 | tcn_tc seed 2 | test | 0.016480393244236845 | 0.004192766723979679 | 12/36 | 4070 |
 | tcn_tc mean (sample std 0.0029113727417280615 combined) | test | 0.019582993891535016 | 0.004813233277180628 | hits 15, 11, 12 | 4070 |
 
-Validation combined F0.5 for the TCN seeds was 0.0018369201122090091, 0.001817421991163707, and 0.33326549934991656. With telecommands it was 0.3332887864207306, 0.3332756242632589, and 0.3332816991374584. Seeds whose anomalies-only validation F0.5 is 0 hit the rare event and missed the anomalies, which is the same pattern as trailing IQR's validation score, at a lower precision.
+Current revision, official test split, unmodified `ESAScores`:
+
+| Detector | Combined F0.5 | Anomalies-only F0.5 | Rare nominal hits | Parameters |
+| --- | ---: | ---: | ---: | ---: |
+| Global STD5 | 0.25268680372486935 | 0.21136388870820877 | 4/36 | 0 |
+| trailing_iqr (sum, a=6, window 20160, k=1, ext=2) | 0.5437977117460051 | 0.22461676276390555 | 17/36 | 0 |
+| tcn_w253_seed0 | 0.023397074243605164 | 0.003681925329386188 | 22/36 | 7078 |
+| Telemanom-ESA | 0.08185802571735683 | 0.013808248994046422 | 27/36 | 84220 |
+| Chronos-2-small | 0.040161155528262237 | 0.00851939840183502 | 31/36 | offline |
 
 Published context, not remeasured here: Telemanom-ESA combined 0.178 and anomalies-only 0.090; pruned Telemanom-ESA combined 0.786 and anomalies-only 0.968. Kaggle's official first-place score of 0.865 is on a hidden test set and used centered windows this stage does not allow.
 
-Chronos-2: not run. `chronos-forecasting` is not installed. No block was timed. A full pass would be 115066 blocks of context 512 and horizon 64.
+Chronos-2: `amazon/chronos-2` was timed at 0.1636 s/block and not scored. `autogluon/chronos-2-small` was scored. See the revision section.
