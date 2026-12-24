@@ -1,0 +1,5 @@
+detector,split,mode,f05,precision,recall,rare_hits,rare_total,anomalies,parameters,seed,detail,selected
+Global STD5,test,combined,0.25268680372486935,0.2882207712415076,0.16923076923076924,4,36,29,0,0,stage 1 gate; tol=5,0
+Global STD5,test,anomalies,0.21136388870820877,0.20499124371722194,0.2413793103448276,4,36,29,0,0,stage 1 gate; tol=5,0
+tcn_int8_qemu,test,combined,0.13213662427737718,0.12763395544170938,0.15384615384615385,6,36,29,7078,0,QEMU RV32IM int8 TCN; static allocation; Stage 3 integer graph,0
+tcn_int8_qemu,test,anomalies,0.0628360107766549,0.05530804735807407,0.13793103448275862,6,36,29,7078,0,QEMU RV32IM int8 TCN; static allocation; Stage 3 integer graph,0

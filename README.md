@@ -6,7 +6,7 @@ Shrinking a spacecraft telemetry anomaly detector to run on an emulated flight c
 
 The project takes an anomaly detector for spacecraft telemetry and reduces it to fit the limits of a flight computer. The reduced model is meant to run on an emulated target, so its behavior can be checked in the loop before any flight hardware is involved.
 
-The repository currently contains the license, this README, the stage 1 evaluation pipeline, the stage 2 causal detectors, and the stage 3 integer quantization of the TCN. Emulation is not implemented yet.
+The repository currently contains the license, this README, the stage 1 evaluation pipeline, the stage 2 causal detectors, the stage 3 integer quantization of the TCN, and the stage 4 RISC-V emulation of that integer kernel.
 
 ## Stage 1
 
@@ -38,11 +38,12 @@ python -m pipeline.stage3 --data-dir data
 
 Post-training int8 combined F0.5 is 0.1321. int4 activations drop that score. C headers for stage 4 are in [quantization/headers/](quantization/headers/). Design notes are in [docs/design/stage3.md](docs/design/stage3.md).
 
-## Planned tooling
+## Stage 4
 
-| Area | Plan |
-|---|---|
-| Dataset | [ESA-ADB v2](https://zenodo.org/records/15237121) (Zenodo 15237121), in use for stage 1 |
-| Emulation | QEMU and Renode, targeting RISC-V |
+Stage 4 compiles a static-allocation C kernel for the Stage 3 integer TCN and runs it on QEMU RISC-V (`virt`, RV32IM). When Renode is installed with the `riscv_virt` platform, the same image is also checked on Renode. RISC-V is a flight-class stand-in; ESA heritage is SPARC LEON. Run it with:
 
-Emulation is not implemented yet.
+```bash
+python -m pipeline.stage4 --data-dir data
+```
+
+The command checks the stage 1 gate, compares QEMU int8 heads with `quantization/integer.py`, and scores the QEMU alarms with unmodified `ESAScores`. Design notes are in [docs/design/stage4.md](docs/design/stage4.md). Results are in [results/stage4_results.csv](results/stage4_results.csv).

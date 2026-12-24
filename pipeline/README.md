@@ -6,4 +6,6 @@
 
 `python -m pipeline.stage3` loads the stage 2 neural target, quantizes it, and writes the stage 3 score table.
 
+`python -m pipeline.stage4` builds the RISC-V firmware, runs the integer TCN in QEMU, checks bit-exact parity with the Stage 3 integer kernel, and writes the stage 4 score table.
+
 Put downloads in `data/` at the repository root. That directory is gitignored.
